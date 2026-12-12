@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 import logging
+import os
 
 from neonize.client import NewClient
 from neonize.events import ConnectedEv, DisconnectedEv, MessageEv
@@ -13,6 +14,7 @@ from config import get_settings
 from database import DenkesDatabase
 from whatsapp_service import (
     IncomingWAMessage,
+    MessageRateLimiter,
     handle_incoming_wa_message,
     qr_bytes_to_svg_data_uri,
     should_handle_wa_message,
@@ -46,7 +48,15 @@ def build_whatsapp_client() -> NewClient:
     db = DenkesDatabase(settings.denkes_db_path)
     db.init_db(seed=True)
     ai_service = GeminiChatService(db=db)
+    limiter = MessageRateLimiter(
+        max_message_age_seconds=settings.wa_max_message_age_seconds,
+        cooldown_seconds=settings.wa_cooldown_seconds,
+        max_messages_per_minute=settings.wa_max_messages_per_minute,
+    )
 
+    session_dir = os.path.dirname(settings.wa_session_db)
+    if session_dir:
+        os.makedirs(session_dir, exist_ok=True)
     client = NewClient(settings.wa_session_db)
 
     @client.event.qr
@@ -87,6 +97,7 @@ def build_whatsapp_client() -> NewClient:
                 group_trigger=settings.wa_group_trigger,
                 safe_mode=settings.wa_safe_mode,
                 allowed_numbers=settings.wa_allowed_numbers,
+                already_filtered=True,
             )
             if reply:
                 wa_client.reply_message(reply, message)
@@ -95,11 +106,17 @@ def build_whatsapp_client() -> NewClient:
         except Exception:
             logger.exception("Gagal memproses pesan WhatsApp masuk.")
         finally:
+            limiter.release(incoming.sender_id)
             _send_presence_safe(wa_client, chat_jid, ChatPresence.CHAT_PRESENCE_PAUSED)
 
     @client.event(MessageEv)
     def on_message(wa_client: NewClient, message: MessageEv) -> None:
         try:
+            msg_timestamp = getattr(message.Info, "Timestamp", None)
+            if limiter.is_stale_message(msg_timestamp):
+                print("[WA Lewati] pesan lama (backlog sebelum bot aktif).")
+                return
+
             source = message.Info.MessageSource
             chat_jid = source.Chat
             sender_jid = (
@@ -123,6 +140,13 @@ def build_whatsapp_client() -> NewClient:
                 safe_mode=settings.wa_safe_mode,
                 allowed_numbers=settings.wa_allowed_numbers,
             ):
+                return
+
+            allowed, notice = limiter.acquire(incoming.sender_id)
+            if not allowed:
+                if notice:
+                    _WORKER_POOL.submit(wa_client.reply_message, notice, message)
+                print(f"[WA Limit] pesan berturut-turut dari {incoming.sender_id} ditahan.")
                 return
 
             _WORKER_POOL.submit(_process_and_reply, wa_client, message, chat_jid, incoming)

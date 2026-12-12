@@ -10,6 +10,7 @@ import main
 import whatsapp_service
 from whatsapp_service import (
     IncomingWAMessage,
+    MessageRateLimiter,
     handle_incoming_wa_message,
     qr_bytes_to_svg_data_uri,
     read_wa_status,
@@ -33,6 +34,19 @@ class WhatsAppDenkesChatbotTests(unittest.TestCase):
         main.db = self._orig_db
         main.ai_service.set_database(self._orig_db)
         self._tmpdir.cleanup()
+
+    def _onboard(self, sender: str, name: str = "Ibu Ani") -> dict[str, str]:
+        ask_resp = self.client.post(
+            "/test-chat", json={"sender": sender, "message": "Halo"}
+        )
+        self.assertEqual(ask_resp.status_code, 200)
+        self.assertIn("sebutkan *nama bapak/ibu*", ask_resp.json()["reply"].lower())
+
+        menu_resp = self.client.post(
+            "/test-chat", json={"sender": sender, "message": name}
+        )
+        self.assertEqual(menu_resp.status_code, 200)
+        return menu_resp.json()
 
     def test_health_check_and_denkes_portal_return_200(self) -> None:
         health_resp = self.client.get("/")
@@ -87,9 +101,90 @@ class WhatsAppDenkesChatbotTests(unittest.TestCase):
         )
         self.assertEqual(missing_resp.status_code, 404)
 
-    def test_free_form_identity_detection_and_disambiguation(self) -> None:
-        # 1. Tanya langsung pakai nama depan siswa -> instan tanpa Gemini
+    def test_first_message_always_shows_welcome_and_menu_navigation(self) -> None:
         with patch.object(main.ai_service, "_get_client") as mock_get_client:
+            # 1. Pesan pertama apa saja meminta nama Bapak/Ibu
+            for idx, first_text in enumerate(("Permisi", "P", "Assalamualaikum"), start=1):
+                sender = f"new-parent-{idx}"
+                resp = self.client.post(
+                    "/test-chat",
+                    json={"sender": sender, "message": first_text},
+                )
+                self.assertEqual(resp.status_code, 200)
+                reply = resp.json()["reply"]
+                self.assertIn("Selamat datang di Layanan Informasi Kesehatan Denkes", reply)
+                self.assertIn("layanan resmi", reply.lower())
+                self.assertIn("sebutkan *nama bapak/ibu*", reply.lower())
+
+            # 2. Nama tidak valid ("123") diminta ulang dengan sopan
+            nav_sender = "new-parent-1"
+            invalid_name = self.client.post(
+                "/test-chat", json={"sender": nav_sender, "message": "123"}
+            )
+            self.assertEqual(invalid_name.status_code, 200)
+            self.assertIn("nama bapak/ibu", invalid_name.json()["reply"].lower())
+
+            # 3. Nama umum ("Ibu Ani") disapa dan menampilkan Daftar Menu
+            greeted = self.client.post(
+                "/test-chat", json={"sender": nav_sender, "message": "Ibu Ani"}
+            )
+            self.assertEqual(greeted.status_code, 200)
+            greeted_reply = greeted.json()["reply"]
+            self.assertIn("Terima kasih, *Ibu Ani*", greeted_reply)
+            self.assertIn("Daftar Menu:", greeted_reply)
+            self.assertIn("1. Cek Kondisi Kesehatan Siswa", greeted_reply)
+            self.assertIn("2. Tanya Seputar Dunia Kesehatan", greeted_reply)
+            self.assertIn("3. Akhiri Sesi", greeted_reply)
+
+            r1 = self.client.post("/test-chat", json={"sender": nav_sender, "message": "1"})
+            self.assertEqual(r1.status_code, 200)
+            self.assertIn("nama siswa", r1.json()["reply"].lower())
+
+            r2 = self.client.post("/test-chat", json={"sender": nav_sender, "message": "2"})
+            self.assertEqual(r2.status_code, 200)
+            self.assertIn("dunia kesehatan", r2.json()["reply"].lower())
+
+            r_menu = self.client.post("/test-chat", json={"sender": nav_sender, "message": "menu"})
+            self.assertEqual(r_menu.status_code, 200)
+            self.assertIn("Terima kasih, *Ibu Ani*", r_menu.json()["reply"])
+            self.assertIn("Daftar Menu:", r_menu.json()["reply"])
+
+            r3 = self.client.post("/test-chat", json={"sender": nav_sender, "message": "3"})
+            self.assertEqual(r3.status_code, 200)
+            self.assertIn("diakhiri", r3.json()["reply"].lower())
+            self.assertFalse(main.ai_service.has_active_session(nav_sender))
+
+            # Pesan berikutnya setelah keluar kembali meminta nama Bapak/Ibu
+            again = self.client.post(
+                "/test-chat",
+                json={"sender": nav_sender, "message": "Halo lagi"},
+            )
+            self.assertEqual(again.status_code, 200)
+            self.assertIn("sebutkan *nama bapak/ibu*", again.json()["reply"].lower())
+
+            # 4. Nama orang tua yang cocok di database ("Bapak Hendra") auto-link ke Ahmad Fauzan
+            linked_sender = "new-parent-2"
+            linked_menu = self.client.post(
+                "/test-chat", json={"sender": linked_sender, "message": "Saya Bapak Hendra"}
+            )
+            self.assertEqual(linked_menu.status_code, 200)
+            linked_reply = linked_menu.json()["reply"]
+            self.assertIn("Terima kasih, *Bapak Hendra*", linked_reply)
+            self.assertIn("Ahmad Fauzan", linked_reply)
+            self.assertIn("terhubung otomatis", linked_reply.lower())
+
+            quick_one = self.client.post(
+                "/test-chat", json={"sender": linked_sender, "message": "1"}
+            )
+            self.assertEqual(quick_one.status_code, 200)
+            self.assertIn("Ahmad Fauzan", quick_one.json()["reply"])
+            self.assertIn("Sehat", quick_one.json()["reply"])
+            mock_get_client.assert_not_called()
+
+    def test_free_form_identity_detection_and_disambiguation(self) -> None:
+        # 1. Tanya langsung pakai nama depan siswa (setelah onboarding nama) -> instan tanpa Gemini
+        with patch.object(main.ai_service, "_get_client") as mock_get_client:
+            self._onboard("parent-free-1")
             suhu_resp = self.client.post(
                 "/test-chat",
                 json={"sender": "parent-free-1", "message": "Suhu Budi berapa?"},
@@ -101,6 +196,7 @@ class WhatsAppDenkesChatbotTests(unittest.TestCase):
             mock_get_client.assert_not_called()
 
         # 2. Identifikasi lewat nama lengkap siswa
+        self._onboard("parent-free-2")
         full_name_resp = self.client.post(
             "/test-chat",
             json={"sender": "parent-free-2", "message": "Ahmad Fauzan"},
@@ -108,6 +204,34 @@ class WhatsAppDenkesChatbotTests(unittest.TestCase):
         self.assertEqual(full_name_resp.status_code, 200)
         self.assertIn("Ahmad Fauzan", full_name_resp.json()["reply"])
         self.assertIn("2026001", full_name_resp.json()["reply"])
+        self.assertIn("kembali ke menu utama", full_name_resp.json()["reply"].lower())
+        self.assertIsNotNone(main.ai_service.get_verified_student_id("parent-free-2"))
+
+        # Kembali ke menu utama dengan "0" atau "kembali" mereset siswa aktif tapi menjaga nama & sesi aktif
+        back_resp = self.client.post(
+            "/test-chat",
+            json={"sender": "parent-free-2", "message": "0"},
+        )
+        self.assertEqual(back_resp.status_code, 200)
+        self.assertIn("Terima kasih, *Ibu Ani*", back_resp.json()["reply"])
+        self.assertIn("Daftar Menu:", back_resp.json()["reply"])
+        self.assertIsNone(main.ai_service.get_verified_student_id("parent-free-2"))
+        self.assertTrue(main.ai_service.has_active_session("parent-free-2"))
+
+        # Cek lagi lalu kembali dengan kata "kembali"
+        self.client.post(
+            "/test-chat",
+            json={"sender": "parent-free-2", "message": "2026002"},
+        )
+        self.assertIsNotNone(main.ai_service.get_verified_student_id("parent-free-2"))
+        back_word_resp = self.client.post(
+            "/test-chat",
+            json={"sender": "parent-free-2", "message": "kembali"},
+        )
+        self.assertEqual(back_word_resp.status_code, 200)
+        self.assertIn("Daftar Menu:", back_word_resp.json()["reply"])
+        self.assertIsNone(main.ai_service.get_verified_student_id("parent-free-2"))
+        self.assertTrue(main.ai_service.has_active_session("parent-free-2"))
 
         # 3. Identifikasi lewat nama orang tua + pertanyaan terbuka ke Gemini
         mock_response = MagicMock()
@@ -115,6 +239,7 @@ class WhatsAppDenkesChatbotTests(unittest.TestCase):
         mock_client = MagicMock()
         mock_client.models.generate_content.return_value = mock_response
 
+        self._onboard("parent-free-3", name="Ibu Dewi")
         with (
             patch.dict(os.environ, {"GEMINI_API_KEY": "real-test-key"}),
             patch.object(main.ai_service, "_get_client", return_value=mock_client),
@@ -130,6 +255,7 @@ class WhatsAppDenkesChatbotTests(unittest.TestCase):
             self.assertIn("Ahmad bugar", ortu_resp.json()["reply"])
             _, kwargs = mock_client.models.generate_content.call_args
             self.assertIn("Ahmad Fauzan", kwargs["config"].system_instruction)
+            self.assertIn("Ibu Dewi", kwargs["config"].system_instruction)
 
         # 4. Disambiguasi jika ada 2 siswa dengan nama depan sama ("Ahmad")
         self.test_db.add_student(
@@ -137,6 +263,7 @@ class WhatsAppDenkesChatbotTests(unittest.TestCase):
             nama="Ahmad Wijaya",
             barak_kamar="Barak D - Kamar 02",
         )
+        self._onboard("parent-free-4")
         ambig_resp = self.client.post(
             "/test-chat",
             json={"sender": "parent-free-4", "message": "Bagaimana kondisi Ahmad?"},
@@ -150,8 +277,11 @@ class WhatsAppDenkesChatbotTests(unittest.TestCase):
     def test_fast_path_queries_and_fast_gemini_config(self) -> None:
         sender = "parent-wa-1"
 
-        # NIM langsung instan tanpa memanggil Gemini
+        # Onboarding nama menampilkan menu, lalu NIM langsung instan tanpa memanggil Gemini
         with patch.object(main.ai_service, "_get_client") as mock_get_client:
+            intro_data = self._onboard(sender)
+            self.assertIn("Daftar Menu:", intro_data["reply"])
+
             ok_resp = self.client.post(
                 "/test-chat",
                 json={"sender": sender, "message": "2026002"},
@@ -260,15 +390,11 @@ class WhatsAppDenkesChatbotTests(unittest.TestCase):
         self.assertIsNone(main.ai_service.get_verified_student_id(sender))
 
     def test_general_health_only_mode_without_nim(self) -> None:
-        # 1. Sapaan biasa mengembalikan panduan sambutan tanpa memanggil Gemini
+        # 1. Onboarding nama menampilkan sambutan + menu tanpa memanggil Gemini
         with patch.object(main.ai_service, "_get_client") as mock_get_client:
-            greet_resp = self.client.post(
-                "/test-chat",
-                json={"sender": "health-only-1", "message": "Halo"},
-            )
-            self.assertEqual(greet_resp.status_code, 200)
-            self.assertIn("selamat datang", greet_resp.json()["reply"].lower())
-            self.assertIn("dunia kesehatan", greet_resp.json()["reply"].lower())
+            menu_data = self._onboard("health-only-1")
+            self.assertIn("terima kasih", menu_data["reply"].lower())
+            self.assertIn("daftar menu:", menu_data["reply"].lower())
 
             # 2. NIM tidak terdaftar langsung ditolak sopan tanpa memanggil Gemini
             bad_nim_resp = self.client.post(
@@ -279,12 +405,13 @@ class WhatsAppDenkesChatbotTests(unittest.TestCase):
             self.assertIn("belum terdaftar", bad_nim_resp.json()["reply"].lower())
             mock_get_client.assert_not_called()
 
-        # 3. Pertanyaan kesehatan umum tanpa NIM memanggil Gemini dengan aturan khusus kesehatan
+        # 3. Pertanyaan kesehatan umum tanpa NIM (setelah onboarding nama) memanggil Gemini dengan aturan khusus kesehatan
         mock_response = MagicMock()
         mock_response.text = "Untuk demam ringan, perbanyak minum air putih dan istirahat."
         mock_client = MagicMock()
         mock_client.models.generate_content.return_value = mock_response
 
+        self._onboard("health-only-2")
         with (
             patch.dict(os.environ, {"GEMINI_API_KEY": "real-test-key"}),
             patch.object(main.ai_service, "_get_client", return_value=mock_client),
@@ -318,7 +445,7 @@ class WhatsAppDenkesChatbotTests(unittest.TestCase):
             handle_incoming_wa_message(casual_msg, ai_service=main.ai_service, safe_mode=True)
         )
 
-        # Pertanyaan bebas yang menyebut nama siswa ("Suhu Budi berapa?") diproses & langsung dijawab
+        # Pesan dengan pemicu atau nama siswa lolos safe_mode=True: minta nama -> kirim nama -> jawab pertanyaan
         budi_msg = IncomingWAMessage(
             sender_id="628111@s.whatsapp.net",
             chat_id="628111@s.whatsapp.net",
@@ -337,6 +464,25 @@ class WhatsAppDenkesChatbotTests(unittest.TestCase):
         self.assertTrue(
             should_handle_wa_message(tanya_msg, ai_service=main.ai_service, safe_mode=True)
         )
+        first_reply = handle_incoming_wa_message(
+            budi_msg, ai_service=main.ai_service, safe_mode=True
+        )
+        self.assertIsNotNone(first_reply)
+        self.assertIn("sebutkan *nama bapak/ibu*", first_reply.lower())
+
+        name_reply = handle_incoming_wa_message(
+            IncomingWAMessage(
+                sender_id="628111@s.whatsapp.net",
+                chat_id="628111@s.whatsapp.net",
+                text="Ibu Ani",
+                is_group=False,
+            ),
+            ai_service=main.ai_service,
+            safe_mode=True,
+        )
+        self.assertIsNotNone(name_reply)
+        self.assertIn("Daftar Menu:", name_reply)
+
         budi_reply = handle_incoming_wa_message(
             budi_msg, ai_service=main.ai_service, safe_mode=True
         )
@@ -373,14 +519,42 @@ class WhatsAppDenkesChatbotTests(unittest.TestCase):
                 IncomingWAMessage(
                     sender_id="628999@s.whatsapp.net",
                     chat_id="628999@s.whatsapp.net",
-                    text="2026001",
+                    text="Halo",
                     is_group=False,
                 ),
                 ai_service=main.ai_service,
-                safe_mode=True,
+                safe_mode=False,
                 allowed_numbers=("6281254941356",),
             )
         )
+        allowed_ask = handle_incoming_wa_message(
+            IncomingWAMessage(
+                sender_id="6281254941356@s.whatsapp.net",
+                chat_id="6281254941356@s.whatsapp.net",
+                text="Halo apa saja",
+                is_group=False,
+            ),
+            ai_service=main.ai_service,
+            safe_mode=False,
+            allowed_numbers=("6281254941356",),
+        )
+        self.assertIsNotNone(allowed_ask)
+        self.assertIn("sebutkan *nama bapak/ibu*", allowed_ask.lower())
+
+        allowed_menu = handle_incoming_wa_message(
+            IncomingWAMessage(
+                sender_id="6281254941356@s.whatsapp.net",
+                chat_id="6281254941356@s.whatsapp.net",
+                text="Ibu Ani",
+                is_group=False,
+            ),
+            ai_service=main.ai_service,
+            safe_mode=False,
+            allowed_numbers=("6281254941356",),
+        )
+        self.assertIsNotNone(allowed_menu)
+        self.assertIn("Daftar Menu:", allowed_menu)
+
         allowed_reply = handle_incoming_wa_message(
             IncomingWAMessage(
                 sender_id="6281254941356@s.whatsapp.net",
@@ -389,7 +563,7 @@ class WhatsAppDenkesChatbotTests(unittest.TestCase):
                 is_group=False,
             ),
             ai_service=main.ai_service,
-            safe_mode=True,
+            safe_mode=False,
             allowed_numbers=("6281254941356",),
         )
         self.assertIsNotNone(allowed_reply)
@@ -444,6 +618,192 @@ class WhatsAppDenkesChatbotTests(unittest.TestCase):
             self.assertEqual(conn_resp.status_code, 200)
             self.assertEqual(conn_resp.json()["status"], "connected")
             self.assertEqual(conn_resp.json()["qr_data_uri"], "")
+
+    def test_export_health_updates_by_date_csv(self) -> None:
+        ahmad = self.test_db.get_student_by_nis("2026001")
+        budi = self.test_db.get_student_by_nis("2026002")
+        self.assertIsNotNone(ahmad)
+        self.assertIsNotNone(budi)
+
+        self.test_db.add_health_update(
+            student_id=ahmad["id"],
+            tanggal="2026-12-01",
+            status_kesehatan="Sehat",
+            suhu_tubuh="36.5 C",
+            keluhan="Tidak ada",
+            tindakan_medis="Kontrol rutin",
+            catatan_denkes="Catatan tanggal 1 Desember",
+            petugas="Serka Dimas",
+        )
+        self.test_db.add_health_update(
+            student_id=budi["id"],
+            tanggal="2026-12-02",
+            status_kesehatan="Pemulihan",
+            suhu_tubuh="37.0 C",
+            keluhan="Batuk berkurang",
+            tindakan_medis="Vitamin",
+            catatan_denkes="Catatan tanggal 2 Desember",
+            petugas="Sertu Rina",
+        )
+
+        # Filter tepat satu tanggal
+        day_resp = self.client.get("/api/health-updates", params={"tanggal": "2026-12-01"})
+        self.assertEqual(day_resp.status_code, 200)
+        updates = day_resp.json()["updates"]
+        self.assertEqual(len(updates), 1)
+        self.assertEqual(updates[0]["nis_nrp"], "2026001")
+        self.assertEqual(updates[0]["catatan_denkes"], "Catatan tanggal 1 Desember")
+
+        # Export CSV satu tanggal (harus punya UTF-8 BOM, header, dan hanya data tanggal itu)
+        csv_resp = self.client.get(
+            "/api/health-updates/export", params={"tanggal": "2026-12-01"}
+        )
+        self.assertEqual(csv_resp.status_code, 200)
+        self.assertTrue(csv_resp.headers["content-type"].startswith("text/csv"))
+        self.assertIn(
+            'filename="laporan-denkes-2026-12-01.csv"',
+            csv_resp.headers["content-disposition"],
+        )
+        self.assertTrue(csv_resp.content.startswith(b"\xef\xbb\xbf"))
+        csv_text = csv_resp.content.decode("utf-8-sig")
+        self.assertIn("Tanggal,NIM/NIS,Nama Siswa", csv_text)
+        self.assertIn("Catatan tanggal 1 Desember", csv_text)
+        self.assertNotIn("Catatan tanggal 2 Desember", csv_text)
+
+        # Export CSV rentang tanggal menyertakan kedua tanggal
+        range_resp = self.client.get(
+            "/api/health-updates/export",
+            params={"start_date": "2026-12-01", "end_date": "2026-12-02"},
+        )
+        self.assertEqual(range_resp.status_code, 200)
+        self.assertIn(
+            'filename="laporan-denkes-2026-12-01_sd_2026-12-02.csv"',
+            range_resp.headers["content-disposition"],
+        )
+        range_text = range_resp.content.decode("utf-8-sig")
+        self.assertIn("Catatan tanggal 1 Desember", range_text)
+        self.assertIn("Catatan tanggal 2 Desember", range_text)
+
+        # Tanggal invalid mengembalikan HTTP 400
+        invalid_resp = self.client.get(
+            "/api/health-updates/export", params={"tanggal": "bukan-tanggal"}
+        )
+        self.assertEqual(invalid_resp.status_code, 400)
+
+    def test_session_ttl_expiration_and_menu_shorthand(self) -> None:
+        sender = "ttl-parent"
+        fake_now = [100.0]
+        with (
+            patch.dict(os.environ, {"SESSION_TTL_MINUTES": "1"}),
+            patch.object(main.ai_service, "_clock", side_effect=lambda: fake_now[0]),
+        ):
+            # 1. t=100s -> pesan pertama meminta nama, pesan kedua menampilkan menu awal
+            ask_name = self.client.post(
+                "/test-chat", json={"sender": sender, "message": "Halo"}
+            )
+            self.assertEqual(ask_name.status_code, 200)
+            self.assertIn("sebutkan *nama bapak/ibu*", ask_name.json()["reply"].lower())
+
+            fake_now[0] = 102.0
+            intro = self.client.post(
+                "/test-chat", json={"sender": sender, "message": "Ibu Ani"}
+            )
+            self.assertEqual(intro.status_code, 200)
+            self.assertIn("Daftar Menu:", intro.json()["reply"])
+
+            # 2. t=105s -> shorthand menu "1 2026001" langsung menampilkan data siswa instan
+            fake_now[0] = 105.0
+            shorthand = self.client.post(
+                "/test-chat", json={"sender": sender, "message": "1 2026001"}
+            )
+            self.assertEqual(shorthand.status_code, 200)
+            self.assertIn("Ahmad Fauzan", shorthand.json()["reply"])
+            self.assertIsNotNone(main.ai_service.get_verified_student_id(sender))
+
+            # 3. t=200s (> 60s sejak aktivitas terakhir t=105s) -> sesi expired, minta nama lagi
+            fake_now[0] = 200.0
+            expired_resp = self.client.post(
+                "/test-chat", json={"sender": sender, "message": "Suhu Ahmad?"}
+            )
+            self.assertEqual(expired_resp.status_code, 200)
+            self.assertIn("sebutkan *nama bapak/ibu*", expired_resp.json()["reply"].lower())
+
+    def test_list_students_with_latest_update_cte(self) -> None:
+        # Tambah siswa tanpa update dan siswa dengan beberapa update berbeda tanggal
+        no_update_student = self.test_db.add_student(
+            nis_nrp="2026005",
+            nama="Zaki Ramadhan",
+            barak_kamar="Barak E - Kamar 01",
+        )
+        ahmad = self.test_db.get_student_by_nis("2026001")
+        self.assertIsNotNone(ahmad)
+        self.test_db.add_health_update(
+            student_id=ahmad["id"],
+            tanggal="2099-01-02",
+            status_kesehatan="Pemulihan",
+            catatan_denkes="Update paling baru",
+        )
+
+        rows = self.test_db.list_students_with_latest_update()
+        by_nis = {r["nis_nrp"]: r for r in rows}
+
+        self.assertIsNone(by_nis[no_update_student["nis_nrp"]]["latest_update"])
+        self.assertEqual(by_nis["2026001"]["latest_update"]["tanggal"], "2099-01-02")
+        self.assertEqual(
+            by_nis["2026001"]["latest_update"]["catatan_denkes"],
+            "Update paling baru",
+        )
+
+    def test_message_rate_limiter_prevents_pileup_and_stale_backlog(self) -> None:
+        mono_now = [1000.0]
+        wall_now = [1700000100.0]
+        limiter = MessageRateLimiter(
+            max_message_age_seconds=60,
+            cooldown_seconds=2.0,
+            max_messages_per_minute=3,
+            clock=lambda: mono_now[0],
+            wall_clock=lambda: wall_now[0],
+        )
+        sender = "628111@s.whatsapp.net"
+
+        # 1. Pesan lama sebelum bot nyala & pesan lebih tua dari 60 detik dianggap stale
+        self.assertTrue(limiter.is_stale_message(1700000090))  # 10s sebelum started_at
+        self.assertTrue(limiter.is_stale_message(1700000090 * 1000))  # format milidetik
+        wall_now[0] = 1700000200.0
+        self.assertTrue(limiter.is_stale_message(1700000110))  # umur 90s > 60s
+        self.assertFalse(limiter.is_stale_message(1700000198))  # umur 2s -> valid
+
+        # 2. In-flight guard menahan pesan ke-2 selama pesan ke-1 belum selesai
+        self.assertEqual(limiter.acquire(sender), (True, None))
+        self.assertEqual(limiter.acquire(sender), (False, None))
+        limiter.release(sender)
+
+        # 3. Cooldown menahan pesan terlalu cepat (< 2s) dan mengizinkan setelah lewat
+        mono_now[0] = 1001.0
+        self.assertEqual(limiter.acquire(sender), (False, None))
+
+        mono_now[0] = 1003.0
+        self.assertEqual(limiter.acquire(sender), (True, None))
+        limiter.release(sender)
+
+        mono_now[0] = 1006.0
+        self.assertEqual(limiter.acquire(sender), (True, None))
+        limiter.release(sender)
+
+        # 4. Batas per-menit (3 pesan/menit): ke-4 mendapat 1 peringatan sopan, ke-5 diabaikan
+        mono_now[0] = 1010.0
+        allowed4, notice4 = limiter.acquire(sender)
+        self.assertFalse(allowed4)
+        self.assertIsNotNone(notice4)
+        self.assertIn("terlalu cepat", notice4.lower())
+
+        mono_now[0] = 1015.0
+        self.assertEqual(limiter.acquire(sender), (False, None))
+
+        # Setelah 60 detik berlalu dari pesan pertama, kuota pulih kembali
+        mono_now[0] = 1065.0
+        self.assertEqual(limiter.acquire(sender), (True, None))
+        limiter.release(sender)
 
 
 if __name__ == "__main__":

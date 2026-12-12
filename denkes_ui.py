@@ -184,6 +184,20 @@ def render_denkes_portal_html() -> str:
       height: 100%;
       object-fit: contain;
     }
+    .export-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: flex-end;
+      margin-bottom: 14px;
+    }
+    .export-toolbar > div { min-width: 170px; }
+    .export-toolbar input { margin-bottom: 0; }
+    .export-actions {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
     @media (max-width: 860px) {
       .container { grid-template-columns: 1fr; }
       .row-2 { grid-template-columns: 1fr; }
@@ -316,12 +330,52 @@ def render_denkes_portal_html() -> str:
     </section>
 
     <section class="card full">
-      <h2>4. Simulator Chat WhatsApp Orang Tua</h2>
+      <h2>4. Export Laporan Kesehatan Harian (Excel / CSV)</h2>
+      <div class="export-toolbar">
+        <div>
+          <label for="exportStartDate">Dari Tanggal</label>
+          <input type="date" id="exportStartDate" />
+        </div>
+        <div>
+          <label for="exportEndDate">Sampai Tanggal</label>
+          <input type="date" id="exportEndDate" />
+        </div>
+        <div class="export-actions">
+          <button type="button" id="filterUpdatesBtn" class="secondary">Tampilkan Data</button>
+          <button type="button" id="exportCsvBtn">Export CSV (Excel)</button>
+          <button type="button" id="exportAllCsvBtn" class="secondary">Export Semua</button>
+        </div>
+      </div>
+      <div id="exportInfo" class="hint">Menampilkan data sesuai tanggal yang dipilih.</div>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Tanggal</th>
+              <th>NIM/NIS</th>
+              <th>Nama Siswa</th>
+              <th>Status</th>
+              <th>Suhu</th>
+              <th>Keluhan</th>
+              <th>Tindakan & Catatan Denkes</th>
+              <th>Petugas</th>
+            </tr>
+          </thead>
+          <tbody id="exportUpdatesBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card full">
+      <h2>5. Simulator Chat WhatsApp Orang Tua</h2>
       <div class="hint">
         Coba cek siswa (<strong>Kondisi Ahmad Fauzan gimana?</strong>, <strong>Suhu Budi berapa?</strong>, <strong>2026001</strong>) atau tanya kesehatan umum (<strong>Cara meredakan demam ringan?</strong>). Bot menolak topik di luar kesehatan. Ketik <strong>/status</strong> atau <strong>/keluar</strong>.
       </div>
       <div id="chatBox" class="chat-box">
-        <div class="bubble bot">Selamat datang di Layanan Informasi Kesehatan Denkes. Anda bisa cek kondisi siswa (sebutkan nama/NIM/nama orang tua) atau bertanya seputar dunia kesehatan.</div>
+        <div class="bubble bot">Selamat datang di Layanan Informasi Kesehatan Denkes.
+Bot ini adalah layanan resmi untuk membantu Bapak/Ibu memantau kondisi kesehatan harian siswa asrama serta menjawab pertanyaan seputar dunia kesehatan.
+
+Sebelum memulai, mohon sebutkan nama Bapak/Ibu terlebih dahulu.</div>
       </div>
       <form id="chatForm" class="chat-controls">
         <input type="text" id="chatInput" placeholder="Ketik pesan sebagai orang tua..." required />
@@ -429,6 +483,7 @@ def render_denkes_portal_html() -> str:
         document.getElementById("tindakanInput").value = "";
         document.getElementById("catatanInput").value = "";
         await loadStudents();
+        await loadFilteredUpdates();
       } else {
         msgEl.style.color = "#991b1b";
         msgEl.textContent = result.detail || "Gagal menyimpan update.";
@@ -543,7 +598,71 @@ def render_denkes_portal_html() -> str:
       }
     }
 
+    const exportStartDate = document.getElementById("exportStartDate");
+    const exportEndDate = document.getElementById("exportEndDate");
+    const exportUpdatesBody = document.getElementById("exportUpdatesBody");
+    const exportInfo = document.getElementById("exportInfo");
+    const todayIso = new Date().toISOString().slice(0, 10);
+    exportStartDate.value = todayIso;
+    exportEndDate.value = todayIso;
+
+    function buildDateQuery() {
+      const params = new URLSearchParams();
+      if (exportStartDate.value) params.set("start_date", exportStartDate.value);
+      if (exportEndDate.value) params.set("end_date", exportEndDate.value);
+      return params.toString();
+    }
+
+    async function loadFilteredUpdates() {
+      const qs = buildDateQuery();
+      const url = qs ? `/api/health-updates?${qs}` : "/api/health-updates";
+      const resp = await fetch(url);
+      const data = await resp.json();
+      exportUpdatesBody.innerHTML = "";
+
+      if (!resp.ok) {
+        exportInfo.textContent = data.detail || "Gagal memuat laporan harian.";
+        return;
+      }
+
+      const updates = data.updates || [];
+      exportInfo.textContent = `Ditemukan ${updates.length} catatan pemeriksaan pada rentang tanggal terpilih.`;
+      if (updates.length === 0) {
+        exportUpdatesBody.innerHTML =
+          '<tr><td colspan="8" style="color:#5a6b7a;">Tidak ada data pemeriksaan pada tanggal ini.</td></tr>';
+        return;
+      }
+
+      updates.forEach((u) => {
+        const tr = document.createElement("tr");
+        const noteText = [u.tindakan_medis, u.catatan_denkes].filter(Boolean).join(" — ") || "-";
+        tr.innerHTML = `
+          <td>${escapeHtml(u.tanggal)}</td>
+          <td><strong>${escapeHtml(u.nis_nrp)}</strong></td>
+          <td>${escapeHtml(u.nama)}</td>
+          <td><span class="badge ${statusBadgeClass(u.status_kesehatan)}">${escapeHtml(u.status_kesehatan)}</span></td>
+          <td>${escapeHtml(u.suhu_tubuh || "-")}</td>
+          <td>${escapeHtml(u.keluhan || "-")}</td>
+          <td>${escapeHtml(noteText)}</td>
+          <td>${escapeHtml(u.petugas || "-")}</td>
+        `;
+        exportUpdatesBody.appendChild(tr);
+      });
+    }
+
+    document.getElementById("filterUpdatesBtn").addEventListener("click", loadFilteredUpdates);
+    document.getElementById("exportCsvBtn").addEventListener("click", () => {
+      const qs = buildDateQuery();
+      window.location.href = qs
+        ? `/api/health-updates/export?${qs}`
+        : "/api/health-updates/export";
+    });
+    document.getElementById("exportAllCsvBtn").addEventListener("click", () => {
+      window.location.href = "/api/health-updates/export";
+    });
+
     loadStudents();
+    loadFilteredUpdates();
     refreshWaStatus();
     setInterval(refreshWaStatus, 3000);
   </script>

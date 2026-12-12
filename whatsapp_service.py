@@ -1,7 +1,11 @@
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import os
+import threading
+import time
+from typing import Callable
 
 import segno
 
@@ -22,6 +26,78 @@ class IncomingWAMessage:
     text: str
     is_group: bool = False
     is_from_me: bool = False
+
+
+class MessageRateLimiter:
+    """Thread-safe limiter to drop stale backlog and prevent per-sender message pileups."""
+
+    def __init__(
+        self,
+        max_message_age_seconds: int = 60,
+        cooldown_seconds: float = 2.0,
+        max_messages_per_minute: int = 10,
+        clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.max_message_age_seconds = max_message_age_seconds
+        self.cooldown_seconds = cooldown_seconds
+        self.max_messages_per_minute = max_messages_per_minute
+        self._clock = clock
+        self._wall_clock = wall_clock
+        self.started_at = self._wall_clock()
+        self._lock = threading.Lock()
+        self._in_flight: set[str] = set()
+        self._recent_timestamps: dict[str, deque[float]] = {}
+        self._last_notice_at: dict[str, float] = {}
+
+    def is_stale_message(self, message_timestamp: int | float | None) -> bool:
+        """Return True if the message is from offline backlog or older than allowed age."""
+        if message_timestamp is None:
+            return False
+        ts = float(message_timestamp)
+        if ts <= 0:
+            return False
+        if ts > 1_000_000_000_000:
+            ts /= 1000.0
+        if ts < (self.started_at - 5.0):
+            return True
+        if self.max_message_age_seconds > 0 and (self._wall_clock() - ts) > self.max_message_age_seconds:
+            return True
+        return False
+
+    def acquire(self, sender_id: str) -> tuple[bool, str | None]:
+        """Try to acquire processing slot for sender_id; returns (allowed, optional_notice)."""
+        now = self._clock()
+        with self._lock:
+            if sender_id in self._in_flight:
+                return False, None
+
+            history = self._recent_timestamps.setdefault(sender_id, deque())
+            while history and (now - history[0]) >= 60.0:
+                history.popleft()
+
+            if history and self.cooldown_seconds > 0 and (now - history[-1]) < self.cooldown_seconds:
+                return False, None
+
+            if self.max_messages_per_minute > 0 and len(history) >= self.max_messages_per_minute:
+                last_notice = self._last_notice_at.get(sender_id)
+                if last_notice is None or (now - last_notice) >= 60.0:
+                    self._last_notice_at[sender_id] = now
+                    return (
+                        False,
+                        "Mohon tunggu sebentar, pesan Bapak/Ibu masuk terlalu cepat. "
+                        "Silakan coba lagi dalam 1 menit.",
+                    )
+                return False, None
+
+            self._in_flight.add(sender_id)
+            history.append(now)
+            return True, None
+
+    def release(self, sender_id: str) -> None:
+        """Release the in-flight processing slot for sender_id."""
+        with self._lock:
+            self._in_flight.discard(sender_id)
 
 
 def truncate_whatsapp_text(text: str) -> str:
@@ -127,9 +203,10 @@ def handle_incoming_wa_message(
     group_trigger: str = "!denkes",
     safe_mode: bool = True,
     allowed_numbers: tuple[str, ...] = (),
+    already_filtered: bool = False,
 ) -> str | None:
     """Process an incoming WhatsApp message with optional safe mode and whitelist."""
-    if not should_handle_wa_message(
+    if not already_filtered and not should_handle_wa_message(
         msg,
         ai_service=ai_service,
         group_trigger=group_trigger,

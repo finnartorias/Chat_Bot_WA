@@ -58,6 +58,10 @@ class Settings:
     wa_group_trigger: str
     wa_safe_mode: bool
     wa_allowed_numbers: tuple[str, ...]
+    session_ttl_minutes: int
+    wa_max_message_age_seconds: int
+    wa_cooldown_seconds: float
+    wa_max_messages_per_minute: int
 
     @property
     def has_gemini_config(self) -> bool:
@@ -88,6 +92,10 @@ def get_settings() -> Settings:
         or "wa_session.db",
         wa_group_trigger=os.getenv("WA_GROUP_TRIGGER", "!denkes").strip()
         or "!denkes",
-        wa_safe_mode=_parse_bool(os.getenv("WA_SAFE_MODE"), default=True),
+        wa_safe_mode=_parse_bool(os.getenv("WA_SAFE_MODE"), default=False),
         wa_allowed_numbers=_parse_phone_list(os.getenv("WA_ALLOWED_NUMBERS")),
+        session_ttl_minutes=int(os.getenv("SESSION_TTL_MINUTES", "30")),
+        wa_max_message_age_seconds=int(os.getenv("WA_MAX_MESSAGE_AGE_SECONDS", "60")),
+        wa_cooldown_seconds=float(os.getenv("WA_COOLDOWN_SECONDS", "2.0")),
+        wa_max_messages_per_minute=int(os.getenv("WA_MAX_MESSAGES_PER_MINUTE", "10")),
     )

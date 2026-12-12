@@ -1,6 +1,7 @@
 import logging
 import re
 import threading
+import time
 from typing import Any, Callable
 
 from google import genai
@@ -85,6 +86,31 @@ _OPEN_QUESTION_MARKERS = (
 _SWITCH_PREFIXES = ("cek ", "nim ", "nis ", "nrp ", "!denkes ", "/denkes ")
 
 
+_PARENT_NAME_PREFIXES = (
+    "perkenalkan nama saya ",
+    "perkenalkan saya ",
+    "halo nama saya ",
+    "halo saya ",
+    "nama saya ",
+    "perkenalkan ",
+    "saya ",
+    "ini ",
+)
+
+
+def _extract_parent_name(raw: str) -> str | None:
+    """Clean and validate a parent/guardian name from onboarding input."""
+    cleaned = (raw or "").strip().strip(":,.- ")
+    lowered = cleaned.lower()
+    for prefix in _PARENT_NAME_PREFIXES:
+        if lowered.startswith(prefix):
+            cleaned = cleaned[len(prefix) :].strip().strip(":,.- ")
+            break
+    if len(cleaned) < 2 or cleaned.isdigit() or not any(ch.isalpha() for ch in cleaned):
+        return None
+    return cleaned
+
+
 def extract_nis_candidate(message: str) -> str | None:
     """Extract a student NIM/NIS/NRP token from free-form text."""
     text = (message or "").strip()
@@ -156,7 +182,8 @@ def _format_student_summary(
         header.extend(_format_update_lines(updates[0]))
 
     header.append(
-        "\nSilakan tanya detail kondisi anak Anda, ketik /status untuk cek ulang, atau /keluar untuk selesai."
+        "\nSilakan tanya detail kondisi siswa, ketik *menu* (atau *0*) untuk kembali ke menu utama, "
+        "*/status* untuk cek ulang, atau */keluar* untuk selesai."
     )
     return "\n".join(header)
 
@@ -248,12 +275,18 @@ class GeminiChatService:
         self,
         db: DenkesDatabase | None = None,
         settings_provider: Callable[[], Settings] = get_settings,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._settings_provider = settings_provider
         self._db = db or DenkesDatabase(settings_provider().denkes_db_path)
+        self._clock = clock
         self._lock = threading.Lock()
+        self._awaiting_name: set[str] = set()
+        self._parent_names: dict[str, str] = {}
+        self._greeted_senders: set[str] = set()
         self._verified_students: dict[str, int] = {}
         self._histories: dict[str, list[types.Content]] = {}
+        self._last_seen: dict[str, float] = {}
         self._client: genai.Client | None = None
         self._client_api_key: str | None = None
 
@@ -268,8 +301,12 @@ class GeminiChatService:
         """Replace the active database instance and clear active sessions."""
         with self._lock:
             self._db = db
+            self._awaiting_name.clear()
+            self._parent_names.clear()
+            self._greeted_senders.clear()
             self._verified_students.clear()
             self._histories.clear()
+            self._last_seen.clear()
 
     def _get_client(self, api_key: str) -> genai.Client:
         if self._client is None or self._client_api_key != api_key:
@@ -280,8 +317,30 @@ class GeminiChatService:
     def reset_history(self, sender: str) -> None:
         """Clear stored session and conversation history for a sender."""
         with self._lock:
+            self._awaiting_name.discard(sender)
+            self._parent_names.pop(sender, None)
+            self._greeted_senders.discard(sender)
             self._verified_students.pop(sender, None)
             self._histories.pop(sender, None)
+            self._last_seen.pop(sender, None)
+
+    def _evict_expired_sessions_locked(self, now: float) -> None:
+        ttl_minutes = self._settings_provider().session_ttl_minutes
+        if ttl_minutes <= 0:
+            return
+        ttl_seconds = ttl_minutes * 60.0
+        expired = [
+            key
+            for key, last_ts in self._last_seen.items()
+            if (now - last_ts) >= ttl_seconds
+        ]
+        for key in expired:
+            self._last_seen.pop(key, None)
+            self._awaiting_name.discard(key)
+            self._parent_names.pop(key, None)
+            self._greeted_senders.discard(key)
+            self._verified_students.pop(key, None)
+            self._histories.pop(key, None)
 
     def get_history(self, sender: str) -> list[types.Content]:
         """Return a copy of the stored conversation history for a sender."""
@@ -294,9 +353,15 @@ class GeminiChatService:
             return self._verified_students.get(sender)
 
     def has_active_session(self, sender: str) -> bool:
-        """Return True if the sender currently has an active student session."""
+        """Return True if the sender is onboarding, greeted, or viewing a student."""
+        now = self._clock()
         with self._lock:
-            return sender in self._verified_students
+            self._evict_expired_sessions_locked(now)
+            return (
+                sender in self._awaiting_name
+                or sender in self._verified_students
+                or sender in self._greeted_senders
+            )
 
     def find_students_by_message(self, message: str) -> list[dict[str, Any]]:
         """Find matching students from NIM, student name, or parent name in text."""
@@ -315,14 +380,43 @@ class GeminiChatService:
                 self._histories.pop(sender, None)
 
     @staticmethod
-    def _welcome_message() -> str:
+    def _ask_name_message() -> str:
         return (
             "Selamat datang di Layanan Informasi Kesehatan Denkes.\n"
-            "Anda dapat:\n"
-            "1. Cek kondisi siswa dengan menyebut *nama siswa*, *NIM/NIS*, atau *nama orang tua* "
-            '(contoh: "Suhu Budi berapa?" atau "2026001").\n'
-            '2. Bertanya seputar *dunia kesehatan* (contoh: "tanya cara meredakan demam ringan").'
+            "Bot ini adalah layanan resmi untuk membantu Bapak/Ibu memantau kondisi kesehatan "
+            "harian siswa asrama serta menjawab pertanyaan seputar dunia kesehatan.\n\n"
+            "Sebelum memulai, mohon sebutkan *nama Bapak/Ibu* terlebih dahulu."
         )
+
+    @staticmethod
+    def _menu_message(
+        parent_name: str | None = None,
+        linked_student: dict[str, Any] | None = None,
+    ) -> str:
+        lines: list[str] = []
+        if parent_name:
+            lines.append(f"Terima kasih, *{parent_name}*.")
+        else:
+            lines.append("Selamat datang di Layanan Informasi Kesehatan Denkes.")
+
+        if linked_student is not None:
+            lines.append(
+                f"Data putra/putri Bapak/Ibu (*{linked_student['nama']}*, "
+                f"NIM/NIS: {linked_student['nis_nrp']}) sudah terhubung otomatis."
+            )
+
+        lines.extend(
+            [
+                "",
+                "Daftar Menu:",
+                "1. Cek Kondisi Kesehatan Siswa (ketik 1, atau langsung ketik nama siswa / NIS).",
+                "2. Tanya Seputar Dunia Kesehatan (ketik 2, atau langsung ajukan pertanyaan kesehatan).",
+                "3. Akhiri Sesi (ketik 3 atau /keluar).",
+                "",
+                "Silakan pilih menu atau sampaikan keperluan Bapak/Ibu.",
+            ]
+        )
+        return "\n".join(lines)
 
     def _call_gemini(
         self,
@@ -398,12 +492,94 @@ class GeminiChatService:
             return "Silakan kirim pesan teks terlebih dahulu."
 
         lowered = cleaned_message.lower()
-        if lowered in {"/reset", "/keluar"}:
+        now = self._clock()
+        with self._lock:
+            self._evict_expired_sessions_locked(now)
+            is_awaiting_name = sender in self._awaiting_name
+            is_greeted = (
+                sender in self._verified_students or sender in self._greeted_senders
+            )
+            parent_name = self._parent_names.get(sender)
+            if is_awaiting_name or is_greeted:
+                self._last_seen[sender] = now
+
+        if lowered in {"/reset", "/keluar"} or (is_greeted and lowered == "3"):
             self.reset_history(sender)
             return (
                 "Sesi telah diakhiri dan riwayat percakapan dihapus. "
-                "Untuk mengecek kondisi siswa lagi, kirim nama siswa atau NIM/NIS (contoh: 2026001)."
+                "Silakan kirim pesan apa saja kapan pun Bapak/Ibu ingin memulai kembali."
             )
+
+        if not is_awaiting_name and not is_greeted:
+            with self._lock:
+                self._awaiting_name.add(sender)
+                self._last_seen[sender] = now
+            return self._ask_name_message()
+
+        if is_awaiting_name:
+            extracted_name = _extract_parent_name(cleaned_message)
+            if extracted_name is None:
+                return (
+                    "Mohon tuliskan *nama Bapak/Ibu* terlebih dahulu agar kami dapat melayani "
+                    "(contoh: Bapak Hendra atau Ibu Ani)."
+                )
+
+            matched_on_name = self.find_students_by_message(extracted_name)
+            linked_student = matched_on_name[0] if len(matched_on_name) == 1 else None
+            with self._lock:
+                self._awaiting_name.discard(sender)
+                self._greeted_senders.add(sender)
+                self._parent_names[sender] = extracted_name
+                self._last_seen[sender] = now
+                if linked_student is not None:
+                    self._verified_students[sender] = linked_student["id"]
+                    self._histories.pop(sender, None)
+            return self._menu_message(
+                parent_name=extracted_name,
+                linked_student=linked_student,
+            )
+
+        if lowered in {
+            "0",
+            "menu",
+            "/menu",
+            "kembali",
+            "kembali ke menu",
+            "help",
+            "bantuan",
+            "!denkes",
+            "/denkes",
+        }:
+            with self._lock:
+                self._verified_students.pop(sender, None)
+                self._histories.pop(sender, None)
+            return self._menu_message(parent_name=parent_name)
+
+        if lowered == "1":
+            active_student_id = self.get_verified_student_id(sender)
+            if active_student_id is not None:
+                student = self._db.get_student_by_id(active_student_id)
+                if student is not None:
+                    updates = self._db.get_student_health_history(
+                        active_student_id, limit=HEALTH_HISTORY_LIMIT
+                    )
+                    return _format_student_summary(student, updates)
+            return (
+                "Silakan ketik *nama siswa*, *NIS/NIM*, atau *nama orang tua/wali* "
+                "untuk mengecek kondisi kesehatan siswa (ketik *menu* untuk kembali ke menu utama)."
+            )
+
+        if lowered == "2":
+            return (
+                "Silakan sampaikan pertanyaan Bapak/Ibu seputar *dunia kesehatan* "
+                "(ketik *menu* untuk kembali ke menu utama)."
+            )
+
+        if lowered.startswith(("1 ", "2 ")):
+            cleaned_message = cleaned_message[2:].strip()
+            if not cleaned_message:
+                return self._menu_message(parent_name=parent_name)
+            lowered = cleaned_message.lower()
 
         matched_students = self.find_students_by_message(cleaned_message)
         if len(matched_students) > 1:
@@ -439,13 +615,19 @@ class GeminiChatService:
                     )
 
                 if lowered in _GREETING_ONLY_MESSAGES:
-                    return self._welcome_message()
+                    return self._menu_message(parent_name=parent_name)
 
                 if not settings.has_gemini_config:
-                    return self._welcome_message()
+                    return self._menu_message(parent_name=parent_name)
 
+                parent_line = (
+                    f"Nama Orang Tua/Wali yang bertanya: {parent_name}\n"
+                    if parent_name
+                    else ""
+                )
                 health_only_instruction = (
                     f"{settings.system_prompt}\n\n"
+                    f"{parent_line}"
                     "ATURAN KHUSUS TOPIK KESEHATAN:\n"
                     "1. Kamu HANYA melayani pertanyaan seputar dunia kesehatan (kesehatan umum, gejala ringan, gizi, kebugaran, kebersihan, dan pertolongan pertama).\n"
                     "2. Jika pertanyaan di LUAR dunia kesehatan (misalnya politik, skor olahraga, coding, matematika, hiburan, atau topik umum lainnya), TOLAK dengan sopan dan jelaskan bahwa layanan ini khusus untuk informasi & edukasi kesehatan Denkes.\n"
@@ -486,8 +668,14 @@ class GeminiChatService:
             return _format_student_summary(student, updates)
 
         denkes_context = _build_denkes_context(student, updates)
+        parent_line = (
+            f"Nama Orang Tua/Wali yang sedang bertanya: {parent_name}\n"
+            if parent_name
+            else ""
+        )
         system_instruction = (
             f"{settings.system_prompt}\n\n"
+            f"{parent_line}"
             "ATURAN WAJIB:\n"
             "1. Untuk pertanyaan tentang kondisi siswa, jawab singkat dan HANYA berdasarkan DATA RESMI SISWA serta RIWAYAT UPDATE KESEHATAN DENKES di bawah (jangan mengarang diagnosis/resep di luar catatan).\n"
             "2. Kamu juga boleh menjawab edukasi kesehatan umum yang relevan secara singkat dan aman.\n"

@@ -1,8 +1,13 @@
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
+import os
 import re
 import sqlite3
+import threading
+import time
 from typing import Any, Iterator
+
+_STUDENTS_CACHE_TTL_SECONDS = 5.0
 
 _IGNORED_PARENT_TITLES = {
     "bapak",
@@ -46,6 +51,32 @@ class DenkesDatabase:
 
     def __init__(self, db_path: str = "denkes.db") -> None:
         self.db_path = db_path
+        self._cache_lock = threading.Lock()
+        self._students_cache: tuple[float, list[dict[str, Any]]] | None = None
+
+    def _invalidate_students_cache(self) -> None:
+        with self._cache_lock:
+            self._students_cache = None
+
+    def _get_cached_students(self) -> list[dict[str, Any]]:
+        now = time.monotonic()
+        with self._cache_lock:
+            if (
+                self._students_cache is not None
+                and (now - self._students_cache[0]) < _STUDENTS_CACHE_TTL_SECONDS
+            ):
+                return [dict(row) for row in self._students_cache[1]]
+
+        with self._connect() as conn:
+            rows = [
+                dict(row)
+                for row in conn.execute(
+                    "SELECT * FROM students ORDER BY nama ASC, id ASC"
+                ).fetchall()
+            ]
+        with self._cache_lock:
+            self._students_cache = (time.monotonic(), rows)
+        return [dict(row) for row in rows]
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -60,6 +91,9 @@ class DenkesDatabase:
 
     def init_db(self, seed: bool = True) -> None:
         """Create tables if needed and optionally insert sample student records."""
+        parent_dir = os.path.dirname(self.db_path)
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
         with self._connect() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute(
@@ -92,6 +126,25 @@ class DenkesDatabase:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_students_nis_lower
+                ON students (LOWER(nis_nrp))
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_health_updates_student_date
+                ON health_updates (student_id, tanggal DESC, id DESC)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_health_updates_tanggal
+                ON health_updates (tanggal DESC)
+                """
+            )
+            self._invalidate_students_cache()
             if not seed:
                 return
 
@@ -206,6 +259,7 @@ class DenkesDatabase:
             row = conn.execute(
                 "SELECT * FROM students WHERE id = ?", (cur.lastrowid,)
             ).fetchone()
+            self._invalidate_students_cache()
             return dict(row)
 
     def add_health_update(
@@ -318,26 +372,82 @@ class DenkesDatabase:
             return [dict(row) for row in rows]
 
     def list_students_with_latest_update(self) -> list[dict[str, Any]]:
-        """List all students along with their latest health update."""
+        """List all students along with their latest health update in one query."""
         with self._connect() as conn:
-            students = conn.execute(
-                "SELECT * FROM students ORDER BY nama ASC, id ASC"
+            rows = conn.execute(
+                """
+                WITH ranked_updates AS (
+                    SELECT
+                        id AS u_id,
+                        student_id AS u_student_id,
+                        tanggal AS u_tanggal,
+                        status_kesehatan AS u_status_kesehatan,
+                        suhu_tubuh AS u_suhu_tubuh,
+                        keluhan AS u_keluhan,
+                        tindakan_medis AS u_tindakan_medis,
+                        catatan_denkes AS u_catatan_denkes,
+                        petugas AS u_petugas,
+                        created_at AS u_created_at,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY student_id
+                            ORDER BY tanggal DESC, id DESC
+                        ) AS rn
+                    FROM health_updates
+                )
+                SELECT
+                    s.id,
+                    s.nis_nrp,
+                    s.nama,
+                    s.tanggal_lahir,
+                    s.barak_kamar,
+                    s.nama_orang_tua,
+                    s.created_at,
+                    r.u_id,
+                    r.u_student_id,
+                    r.u_tanggal,
+                    r.u_status_kesehatan,
+                    r.u_suhu_tubuh,
+                    r.u_keluhan,
+                    r.u_tindakan_medis,
+                    r.u_catatan_denkes,
+                    r.u_petugas,
+                    r.u_created_at
+                FROM students s
+                LEFT JOIN ranked_updates r
+                    ON r.u_student_id = s.id AND r.rn = 1
+                ORDER BY s.nama ASC, s.id ASC
+                """
             ).fetchall()
-            result: list[dict[str, Any]] = []
-            for s in students:
-                student_dict = dict(s)
-                latest = conn.execute(
-                    """
-                    SELECT * FROM health_updates
-                    WHERE student_id = ?
-                    ORDER BY tanggal DESC, id DESC
-                    LIMIT 1
-                    """,
-                    (student_dict["id"],),
-                ).fetchone()
-                student_dict["latest_update"] = dict(latest) if latest is not None else None
-                result.append(student_dict)
-            return result
+
+        result: list[dict[str, Any]] = []
+        for row in rows:
+            latest_update = None
+            if row["u_id"] is not None:
+                latest_update = {
+                    "id": row["u_id"],
+                    "student_id": row["u_student_id"],
+                    "tanggal": row["u_tanggal"],
+                    "status_kesehatan": row["u_status_kesehatan"],
+                    "suhu_tubuh": row["u_suhu_tubuh"],
+                    "keluhan": row["u_keluhan"],
+                    "tindakan_medis": row["u_tindakan_medis"],
+                    "catatan_denkes": row["u_catatan_denkes"],
+                    "petugas": row["u_petugas"],
+                    "created_at": row["u_created_at"],
+                }
+            result.append(
+                {
+                    "id": row["id"],
+                    "nis_nrp": row["nis_nrp"],
+                    "nama": row["nama"],
+                    "tanggal_lahir": row["tanggal_lahir"],
+                    "barak_kamar": row["barak_kamar"],
+                    "nama_orang_tua": row["nama_orang_tua"],
+                    "created_at": row["created_at"],
+                    "latest_update": latest_update,
+                }
+            )
+        return result
 
     def find_students_in_text(self, message: str) -> list[dict[str, Any]]:
         """Find matching students by NIM/NIS, full name, first/last name, or parent name."""
@@ -347,14 +457,7 @@ class DenkesDatabase:
 
         text_lower = text.lower()
         tokens = set(re.findall(r"[a-z0-9_-]+", text_lower))
-
-        with self._connect() as conn:
-            students = [
-                dict(row)
-                for row in conn.execute(
-                    "SELECT * FROM students ORDER BY nama ASC, id ASC"
-                ).fetchall()
-            ]
+        students = self._get_cached_students()
 
         # Priority 1: Exact NIM/NIS token match
         for student in students:
@@ -390,3 +493,65 @@ class DenkesDatabase:
             ):
                 partial_matches.append(student)
         return partial_matches
+
+    def list_health_updates_by_date(
+        self,
+        tanggal: str | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List Denkes health updates joined with student info, optionally filtered by date."""
+        def _clean_date(raw: str | None) -> str | None:
+            if raw is None or not raw.strip():
+                return None
+            normalized = normalize_birth_date(raw)
+            if not normalized:
+                raise ValueError(
+                    "Format tanggal filter tidak valid. Gunakan YYYY-MM-DD atau DD-MM-YYYY."
+                )
+            return normalized
+
+        norm_tanggal = _clean_date(tanggal)
+        norm_start = _clean_date(start_date)
+        norm_end = _clean_date(end_date)
+
+        where_clauses: list[str] = []
+        params: list[str] = []
+        if norm_tanggal:
+            where_clauses.append("h.tanggal = ?")
+            params.append(norm_tanggal)
+        if norm_start:
+            where_clauses.append("h.tanggal >= ?")
+            params.append(norm_start)
+        if norm_end:
+            where_clauses.append("h.tanggal <= ?")
+            params.append(norm_end)
+
+        where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT
+                    h.id,
+                    h.student_id,
+                    h.tanggal,
+                    s.nis_nrp,
+                    s.nama,
+                    s.barak_kamar,
+                    s.nama_orang_tua,
+                    h.status_kesehatan,
+                    h.suhu_tubuh,
+                    h.keluhan,
+                    h.tindakan_medis,
+                    h.catatan_denkes,
+                    h.petugas,
+                    h.created_at
+                FROM health_updates h
+                JOIN students s ON h.student_id = s.id
+                {where_sql}
+                ORDER BY h.tanggal DESC, s.nama ASC, h.id DESC
+                """,
+                params,
+            ).fetchall()
+            return [dict(row) for row in rows]
