@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import os
+import random
 import threading
 import time
 from typing import Callable
@@ -76,6 +77,18 @@ class MessageRateLimiter:
             while history and (now - history[0]) >= 60.0:
                 history.popleft()
 
+            if len(self._recent_timestamps) > 500:
+                stale_senders = [
+                    sid
+                    for sid, dq in self._recent_timestamps.items()
+                    if sid != sender_id
+                    and sid not in self._in_flight
+                    and (not dq or (now - dq[-1]) >= 60.0)
+                ]
+                for sid in stale_senders:
+                    self._recent_timestamps.pop(sid, None)
+                    self._last_notice_at.pop(sid, None)
+
             if history and self.cooldown_seconds > 0 and (now - history[-1]) < self.cooldown_seconds:
                 return False, None
 
@@ -98,6 +111,60 @@ class MessageRateLimiter:
         """Release the in-flight processing slot for sender_id."""
         with self._lock:
             self._in_flight.discard(sender_id)
+
+
+class OutboundReplyThrottle:
+    """Thread-safe global reply pacer with random jitter to mimic human cadence."""
+
+    def __init__(
+        self,
+        min_interval_seconds: float = 1.2,
+        jitter_seconds: float = 0.8,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+        jitter_fn: Callable[[float, float], float] = random.uniform,
+    ) -> None:
+        self.min_interval_seconds = max(0.0, float(min_interval_seconds))
+        self.jitter_seconds = max(0.0, float(jitter_seconds))
+        self._clock = clock
+        self._sleep = sleep
+        self._jitter_fn = jitter_fn
+        self._lock = threading.Lock()
+        self._next_allowed_at: float | None = None
+
+    def wait(self) -> float:
+        """Reserve the next send slot and sleep outside the lock if needed."""
+        if self.min_interval_seconds <= 0 and self.jitter_seconds <= 0:
+            return 0.0
+        with self._lock:
+            now = self._clock()
+            if self._next_allowed_at is None or now >= self._next_allowed_at:
+                scheduled_at = now
+                delay = 0.0
+            else:
+                scheduled_at = self._next_allowed_at
+                delay = scheduled_at - now
+            jitter = (
+                max(0.0, float(self._jitter_fn(0.0, self.jitter_seconds)))
+                if self.jitter_seconds > 0
+                else 0.0
+            )
+            self._next_allowed_at = scheduled_at + self.min_interval_seconds + jitter
+        if delay > 0:
+            self._sleep(delay)
+        return delay
+
+
+def compute_human_typing_delay(
+    text: str,
+    min_seconds: float = 0.6,
+    max_seconds: float = 1.8,
+    jitter_fn: Callable[[float, float], float] = random.uniform,
+) -> float:
+    """Estimate natural typing duration proportional to reply length."""
+    base = min(max_seconds, min_seconds + len(text or "") * 0.005)
+    jitter = float(jitter_fn(-0.15, 0.25))
+    return max(min_seconds, min(max_seconds, base + jitter))
 
 
 def truncate_whatsapp_text(text: str) -> str:

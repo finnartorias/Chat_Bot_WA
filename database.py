@@ -317,6 +317,34 @@ class DenkesDatabase:
             ).fetchone()
             return dict(row)
 
+    def _delete_by_id(
+        self,
+        table: str,
+        record_id: int,
+        missing_label: str,
+    ) -> dict[str, Any]:
+        if table not in {"students", "health_updates"}:
+            raise ValueError(f"Tabel tidak dikenal: {table}")
+        with self._connect() as conn:
+            row = conn.execute(
+                f"DELETE FROM {table} WHERE id = ? RETURNING *", (record_id,)
+            ).fetchone()
+        if row is None:
+            raise LookupError(f"{missing_label} dengan id {record_id} tidak ditemukan.")
+        return dict(row)
+
+    def delete_student(self, student_id: int) -> dict[str, Any]:
+        """Delete a student and cascade-delete all of their health updates."""
+        deleted = self._delete_by_id("students", student_id, "Siswa")
+        self._invalidate_students_cache()
+        return deleted
+
+    def delete_health_update(self, update_id: int) -> dict[str, Any]:
+        """Delete a single Denkes daily health update by ID."""
+        return self._delete_by_id(
+            "health_updates", update_id, "Catatan kesehatan"
+        )
+
     def verify_student(self, nis_nrp: str, birth_date_raw: str) -> dict[str, Any] | None:
         """Verify student identity using NIS/NRP and birth date."""
         clean_nis = (nis_nrp or "").strip()

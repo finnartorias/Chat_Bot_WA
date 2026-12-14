@@ -6,8 +6,8 @@ from dotenv import load_dotenv
 load_dotenv()
 
 _DEFAULT_SYSTEM_PROMPT = (
-    "Kamu adalah asisten resmi Layanan Informasi Kesehatan Denkes asrama. "
-    "Jawab pertanyaan orang tua dengan sopan, ramah, singkat, dan menenangkan dalam bahasa Indonesia."
+    "Kamu adalah petugas Layanan Informasi Kesehatan Denkes asrama. "
+    "Jawab pertanyaan orang tua secara alami seperti admin manusia yang ramah, sopan, singkat, dan menenangkan dalam bahasa Indonesia."
 )
 
 
@@ -62,6 +62,10 @@ class Settings:
     wa_max_message_age_seconds: int
     wa_cooldown_seconds: float
     wa_max_messages_per_minute: int
+    wa_reply_delay_seconds: float
+    wa_reply_jitter_seconds: float
+    gemini_max_concurrent_requests: int
+    health_cache_ttl_seconds: int
 
     @property
     def has_gemini_config(self) -> bool:
@@ -98,4 +102,16 @@ def get_settings() -> Settings:
         wa_max_message_age_seconds=int(os.getenv("WA_MAX_MESSAGE_AGE_SECONDS", "60")),
         wa_cooldown_seconds=float(os.getenv("WA_COOLDOWN_SECONDS", "2.0")),
         wa_max_messages_per_minute=int(os.getenv("WA_MAX_MESSAGES_PER_MINUTE", "10")),
+        wa_reply_delay_seconds=max(
+            0.0, float(os.getenv("WA_REPLY_DELAY_SECONDS", "1.2"))
+        ),
+        wa_reply_jitter_seconds=max(
+            0.0, float(os.getenv("WA_REPLY_JITTER_SECONDS", "0.8"))
+        ),
+        gemini_max_concurrent_requests=max(
+            1, int(os.getenv("GEMINI_MAX_CONCURRENT_REQUESTS", "3"))
+        ),
+        health_cache_ttl_seconds=max(
+            0, int(os.getenv("HEALTH_CACHE_TTL_SECONDS", "600"))
+        ),
     )

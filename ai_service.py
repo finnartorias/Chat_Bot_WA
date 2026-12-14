@@ -1,3 +1,4 @@
+from datetime import datetime
 import logging
 import re
 import threading
@@ -14,6 +15,7 @@ logger = logging.getLogger(__name__)
 
 MAX_HISTORY_MESSAGES = 8
 HEALTH_HISTORY_LIMIT = 3
+HEALTH_FAQ_CACHE_MAX_SIZE = 200
 
 _DATE_PATTERN = re.compile(r"\b(\d{2}[-/]\d{2}[-/]\d{4}|\d{4}[-/]\d{2}[-/]\d{2})\b")
 _TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
@@ -97,6 +99,357 @@ _PARENT_NAME_PREFIXES = (
     "ini ",
 )
 
+_MALE_TITLES = {
+    "bapak",
+    "pak",
+    "bpk",
+    "bp",
+    "ayah",
+    "papa",
+    "abi",
+    "abah",
+    "mas",
+    "bang",
+    "abang",
+    "om",
+    "mr",
+    "tuan",
+    "tn",
+    "haji",
+    "ustadz",
+    "ust",
+    "drs",
+}
+_FEMALE_TITLES = {
+    "ibu",
+    "bu",
+    "ny",
+    "nyonya",
+    "bunda",
+    "mama",
+    "umi",
+    "ummi",
+    "mbak",
+    "mba",
+    "teteh",
+    "teh",
+    "tante",
+    "mrs",
+    "ms",
+    "miss",
+    "hj",
+    "hajah",
+    "hajjah",
+    "ustadzah",
+    "dra",
+}
+_UNISEX_NAMES = {
+    "dwi",
+    "eka",
+    "tri",
+    "cahya",
+    "nur",
+    "ari",
+    "arie",
+    "andi",
+    "nanda",
+    "febri",
+    "febry",
+    "kurnia",
+    "restu",
+    "rizky",
+    "rizki",
+    "bintang",
+    "novi",
+    "yuli",
+    "lutfi",
+    "luthfi",
+}
+_FEMALE_SUFFIXES = ("wati", "ningsih", "ningrum")
+_MALE_NAMES = {
+    "ahmad",
+    "agus",
+    "akbar",
+    "ali",
+    "amir",
+    "anton",
+    "arif",
+    "bagas",
+    "bagus",
+    "bambang",
+    "bayu",
+    "budi",
+    "darmawan",
+    "dedi",
+    "dedy",
+    "deni",
+    "dharma",
+    "dimas",
+    "doni",
+    "eko",
+    "fajar",
+    "farhan",
+    "fauzan",
+    "firmansyah",
+    "galih",
+    "gilang",
+    "gunawan",
+    "hadi",
+    "hafiz",
+    "hakim",
+    "hamzah",
+    "hanif",
+    "hari",
+    "haryanto",
+    "hasan",
+    "hendra",
+    "hendri",
+    "hendro",
+    "heri",
+    "herman",
+    "hidayat",
+    "ilham",
+    "imam",
+    "indra",
+    "irfan",
+    "irwan",
+    "ismail",
+    "ivan",
+    "joko",
+    "kemal",
+    "kevin",
+    "khairul",
+    "lukman",
+    "maulana",
+    "muhammad",
+    "mulyono",
+    "nugroho",
+    "pandu",
+    "panji",
+    "prabowo",
+    "purnomo",
+    "putra",
+    "rahmat",
+    "rendi",
+    "rendra",
+    "reza",
+    "ridho",
+    "ridwan",
+    "riko",
+    "rio",
+    "riyanto",
+    "rizal",
+    "rohman",
+    "rudi",
+    "rudy",
+    "rusli",
+    "ryan",
+    "saiful",
+    "satria",
+    "setiawan",
+    "sigit",
+    "slamet",
+    "soleh",
+    "sudirman",
+    "sugeng",
+    "suharto",
+    "sulaiman",
+    "supriadi",
+    "surya",
+    "susanto",
+    "sutrisno",
+    "syahrul",
+    "taufik",
+    "teguh",
+    "tono",
+    "triyono",
+    "umar",
+    "usman",
+    "wahyu",
+    "wawan",
+    "wibowo",
+    "widodo",
+    "yanto",
+    "yogi",
+    "yuda",
+    "yudha",
+    "yusuf",
+    "zainal",
+    "zaki",
+    "zulkarnaen",
+}
+_FEMALE_NAMES = {
+    "aisyah",
+    "alya",
+    "amalia",
+    "amanda",
+    "amelia",
+    "ana",
+    "anggun",
+    "ani",
+    "anisa",
+    "annisa",
+    "aprilia",
+    "arni",
+    "asri",
+    "astuti",
+    "aulia",
+    "ayu",
+    "aziza",
+    "azizah",
+    "bella",
+    "bunga",
+    "citra",
+    "dewi",
+    "diah",
+    "dian",
+    "dina",
+    "dinda",
+    "eni",
+    "erika",
+    "erna",
+    "eva",
+    "farah",
+    "fatimah",
+    "fitri",
+    "fitria",
+    "fitriani",
+    "hana",
+    "hani",
+    "hannah",
+    "hartati",
+    "hayati",
+    "ida",
+    "indah",
+    "indri",
+    "intan",
+    "ira",
+    "irma",
+    "kartika",
+    "khodijah",
+    "khotijah",
+    "kumala",
+    "laila",
+    "laras",
+    "lestari",
+    "lia",
+    "lilis",
+    "linda",
+    "lisa",
+    "maya",
+    "mega",
+    "mei",
+    "melati",
+    "mira",
+    "mutiara",
+    "nadia",
+    "nadya",
+    "nafila",
+    "nana",
+    "neneng",
+    "nia",
+    "nina",
+    "nisa",
+    "nurul",
+    "oktavia",
+    "puspa",
+    "puspita",
+    "putri",
+    "rahayu",
+    "rahma",
+    "rahmawati",
+    "rani",
+    "ratih",
+    "ratna",
+    "rina",
+    "rini",
+    "risma",
+    "rosita",
+    "santi",
+    "sarah",
+    "sari",
+    "selvi",
+    "shinta",
+    "sinta",
+    "siska",
+    "siti",
+    "sri",
+    "suci",
+    "sulastri",
+    "sumiati",
+    "susanti",
+    "susi",
+    "syifa",
+    "tari",
+    "tiara",
+    "tika",
+    "tina",
+    "tuti",
+    "ulfah",
+    "utami",
+    "vera",
+    "vina",
+    "wahyuni",
+    "widya",
+    "wulan",
+    "yani",
+    "yanti",
+    "yasmin",
+    "yuni",
+    "yunita",
+    "zahra",
+    "zainab",
+}
+
+
+def detect_gender_salutation(name: str) -> tuple[str, str]:
+    """Detect probable gender and polite Indonesian salutation from a name/title.
+
+    Returns ("male", "Bapak"), ("female", "Ibu"), or ("unknown", "Bapak/Ibu").
+    """
+    tokens = re.findall(r"[a-z]+", (name or "").lower())
+    if not tokens:
+        return "unknown", "Bapak/Ibu"
+
+    first = tokens[0]
+    if first in _MALE_TITLES:
+        return "male", "Bapak"
+    if first in _FEMALE_TITLES:
+        return "female", "Ibu"
+
+    if first in _MALE_NAMES:
+        return "male", "Bapak"
+    if first in _FEMALE_NAMES:
+        return "female", "Ibu"
+
+    for tok in tokens[1:]:
+        if tok in _FEMALE_NAMES or (len(tok) >= 5 and tok.endswith(_FEMALE_SUFFIXES)):
+            return "female", "Ibu"
+        if tok in _MALE_NAMES:
+            return "male", "Bapak"
+
+    if len(first) >= 5 and first.endswith(_FEMALE_SUFFIXES):
+        return "female", "Ibu"
+
+    return "unknown", "Bapak/Ibu"
+
+
+def _format_parent_display_name(parent_name: str, salutation: str) -> str:
+    """Normalize name capitalization and prefix Bapak/Ibu unless a title is already present."""
+    cleaned = " ".join((parent_name or "").split())
+    if not cleaned:
+        return ""
+    formatted = " ".join(
+        word.capitalize() if word.islower() else word
+        for word in cleaned.split(" ")
+    )
+    if salutation not in {"Bapak", "Ibu"}:
+        return formatted
+    tokens = re.findall(r"[a-z]+", formatted.lower())
+    if tokens and tokens[0] in (_MALE_TITLES | _FEMALE_TITLES):
+        return formatted
+    return f"{salutation} {formatted}"
+
 
 def _extract_parent_name(raw: str) -> str | None:
     """Clean and validate a parent/guardian name from onboarding input."""
@@ -146,44 +499,68 @@ def _is_pure_identity_message(message: str, student: dict[str, Any]) -> bool:
     return len(remaining) == 0
 
 
+def _build_opening_greeting(
+    incoming_message: str = "", hour: int | None = None
+) -> str:
+    """Build a warm, time-aware or salam-aware Indonesian opening greeting."""
+    lowered = (incoming_message or "").strip().lower()
+    if "assalam" in lowered or lowered in {"salam", "assalamualaikum wr wb"}:
+        return "Waalaikumsalam warahmatullahi wabarakatuh, Bapak/Ibu. 🙏"
+
+    current_hour = datetime.now().hour if hour is None else hour
+    if 4 <= current_hour < 11:
+        period = "pagi"
+    elif 11 <= current_hour < 15:
+        period = "siang"
+    elif 15 <= current_hour < 18:
+        period = "sore"
+    else:
+        period = "malam"
+    return f"Halo, selamat {period}, Bapak/Ibu. 🙏"
+
+
 def _format_update_lines(update: dict[str, Any]) -> list[str]:
     lines = [
-        f"- Tanggal: {update['tanggal']}",
-        f"  Status Kesehatan: {update['status_kesehatan']}",
+        f"• Tanggal: {update['tanggal']}",
+        f"• Status: *{update['status_kesehatan']}*",
     ]
     if update.get("suhu_tubuh"):
-        lines.append(f"  Suhu Tubuh: {update['suhu_tubuh']}")
+        lines.append(f"• Suhu Tubuh: {update['suhu_tubuh']}")
     if update.get("keluhan"):
-        lines.append(f"  Keluhan: {update['keluhan']}")
+        lines.append(f"• Keluhan: {update['keluhan']}")
     if update.get("tindakan_medis"):
-        lines.append(f"  Tindakan Medis: {update['tindakan_medis']}")
+        lines.append(f"• Tindakan Medis: {update['tindakan_medis']}")
     if update.get("catatan_denkes"):
-        lines.append(f"  Catatan Denkes: {update['catatan_denkes']}")
+        lines.append(f"• Catatan Denkes: {update['catatan_denkes']}")
     if update.get("petugas"):
-        lines.append(f"  Petugas: {update['petugas']}")
+        lines.append(f"• Petugas: {update['petugas']}")
     return lines
 
 
 def _format_student_summary(
-    student: dict[str, Any], updates: list[dict[str, Any]]
+    student: dict[str, Any],
+    updates: list[dict[str, Any]],
+    salutation: str = "Bapak/Ibu",
 ) -> str:
     header = [
-        f"Data Siswa: {student['nama']} (NIM/NIS: {student['nis_nrp']})",
+        "📋 *Informasi Kesehatan Siswa Denkes*",
+        f"• Nama Siswa: *{student['nama']}* (NIM/NIS: {student['nis_nrp']})",
     ]
     if student.get("barak_kamar"):
-        header.append(f"Barak/Kamar: {student['barak_kamar']}")
+        header.append(f"• Barak/Kamar: {student['barak_kamar']}")
 
     if not updates:
         header.append(
             "\nBelum ada catatan pemeriksaan kesehatan harian dari Denkes untuk siswa ini."
         )
     else:
-        header.append("\nUpdate Kesehatan Terbaru Denkes:")
+        header.append("\n🩺 *Update Kesehatan Terbaru Denkes:*")
         header.extend(_format_update_lines(updates[0]))
 
     header.append(
-        "\nSilakan tanya detail kondisi siswa, ketik *menu* (atau *0*) untuk kembali ke menu utama, "
-        "*/status* untuk cek ulang, atau */keluar* untuk selesai."
+        f"\nJika ada detail kondisi ananda yang ingin ditanyakan, silakan langsung kirim pesan ya {salutation}. "
+        "Ketik *menu* (atau *0*) untuk kembali ke menu utama, */status* untuk cek ulang, "
+        "atau */keluar* jika sudah selesai. 😊"
     )
     return "\n".join(header)
 
@@ -192,6 +569,7 @@ def _try_fast_path_answer(
     student: dict[str, Any],
     updates: list[dict[str, Any]],
     message: str,
+    salutation: str = "Bapak/Ibu",
 ) -> str | None:
     """Return an instant SQLite-backed answer for common Denkes queries without calling AI."""
     lowered = (message or "").strip().lower()
@@ -199,7 +577,7 @@ def _try_fast_path_answer(
         return None
 
     if lowered in {"/status", "status", "cek"}:
-        return _format_student_summary(student, updates)
+        return _format_student_summary(student, updates, salutation=salutation)
 
     if any(marker in lowered for marker in _OPEN_QUESTION_MARKERS):
         return None
@@ -213,8 +591,9 @@ def _try_fast_path_answer(
     latest = updates[0]
 
     if any(k in lowered for k in ("riwayat", "sebelumnya", "kemarin", "history", "perkembangan")):
-        lines = [f"Riwayat Update Kesehatan Denkes untuk {name_label}:"]
+        lines = [f"📋 *Riwayat Update Kesehatan Denkes untuk {name_label}:*"]
         for update in updates[:HEALTH_HISTORY_LIMIT]:
+            lines.append("")
             lines.extend(_format_update_lines(update))
         return "\n".join(lines)
 
@@ -230,8 +609,8 @@ def _try_fast_path_answer(
         catatan = latest.get("catatan_denkes") or "-"
         return (
             f"Tindakan/Obat Denkes untuk {name_label} ({latest['tanggal']}):\n"
-            f"- Tindakan: {tindakan}\n"
-            f"- Catatan Denkes: {catatan}"
+            f"• Tindakan: {tindakan}\n"
+            f"• Catatan Denkes: {catatan}"
         )
 
     if any(k in lowered for k in ("keluhan", "gejala", "sakit apa")):
@@ -268,6 +647,33 @@ def _build_denkes_context(
     return "\n".join(lines)
 
 
+def _build_parent_instruction_line(
+    parent_name: str | None,
+    salutation: str,
+    prefix: str = "Nama Orang Tua/Wali yang bertanya",
+) -> str:
+    if not parent_name:
+        return ""
+    display_name = _format_parent_display_name(parent_name, salutation)
+    if not display_name:
+        return ""
+    return f"{prefix}: {display_name}\nSapaan wajib untuk pengguna ini: {salutation}.\n"
+
+
+def _normalize_faq_key(text: str) -> str:
+    """Normalize a short health question for shared FAQ response caching."""
+    collapsed = " ".join((text or "").strip().lower().split())
+    return collapsed.rstrip("?!., ")
+
+
+def _is_rate_limit_error(exc: Exception) -> bool:
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    if code == 429:
+        return True
+    msg = str(exc)
+    return "429" in msg or "RESOURCE_EXHAUSTED" in msg
+
+
 class GeminiChatService:
     """Manages free-form identity detection, instant fast-path answers, and Gemini Q&A."""
 
@@ -276,22 +682,29 @@ class GeminiChatService:
         db: DenkesDatabase | None = None,
         settings_provider: Callable[[], Settings] = get_settings,
         clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self._settings_provider = settings_provider
         self._db = db or DenkesDatabase(settings_provider().denkes_db_path)
         self._clock = clock
+        self._sleep = sleep
         self._lock = threading.Lock()
+        initial_settings = settings_provider()
+        self._gemini_semaphore = threading.Semaphore(
+            max(1, initial_settings.gemini_max_concurrent_requests)
+        )
         self._awaiting_name: set[str] = set()
         self._parent_names: dict[str, str] = {}
+        self._parent_salutations: dict[str, str] = {}
         self._greeted_senders: set[str] = set()
         self._verified_students: dict[str, int] = {}
         self._histories: dict[str, list[types.Content]] = {}
         self._last_seen: dict[str, float] = {}
+        self._health_faq_cache: dict[tuple[str, str], tuple[float, str]] = {}
         self._client: genai.Client | None = None
         self._client_api_key: str | None = None
 
         try:
-            initial_settings = settings_provider()
             if initial_settings.has_gemini_config:
                 self._get_client(initial_settings.gemini_api_key)
         except Exception:
@@ -303,10 +716,12 @@ class GeminiChatService:
             self._db = db
             self._awaiting_name.clear()
             self._parent_names.clear()
+            self._parent_salutations.clear()
             self._greeted_senders.clear()
             self._verified_students.clear()
             self._histories.clear()
             self._last_seen.clear()
+            self._health_faq_cache.clear()
 
     def _get_client(self, api_key: str) -> genai.Client:
         if self._client is None or self._client_api_key != api_key:
@@ -319,6 +734,7 @@ class GeminiChatService:
         with self._lock:
             self._awaiting_name.discard(sender)
             self._parent_names.pop(sender, None)
+            self._parent_salutations.pop(sender, None)
             self._greeted_senders.discard(sender)
             self._verified_students.pop(sender, None)
             self._histories.pop(sender, None)
@@ -338,6 +754,7 @@ class GeminiChatService:
             self._last_seen.pop(key, None)
             self._awaiting_name.discard(key)
             self._parent_names.pop(key, None)
+            self._parent_salutations.pop(key, None)
             self._greeted_senders.discard(key)
             self._verified_students.pop(key, None)
             self._histories.pop(key, None)
@@ -351,6 +768,11 @@ class GeminiChatService:
         """Return the currently active student ID for a sender, if any."""
         with self._lock:
             return self._verified_students.get(sender)
+
+    def get_parent_salutation(self, sender: str) -> str:
+        """Return the detected polite salutation (Bapak, Ibu, or Bapak/Ibu) for a sender."""
+        with self._lock:
+            return self._parent_salutations.get(sender, "Bapak/Ibu")
 
     def has_active_session(self, sender: str) -> bool:
         """Return True if the sender is onboarding, greeted, or viewing a student."""
@@ -380,40 +802,40 @@ class GeminiChatService:
                 self._histories.pop(sender, None)
 
     @staticmethod
-    def _ask_name_message() -> str:
+    def _ask_name_message(incoming_message: str = "") -> str:
+        greeting = _build_opening_greeting(incoming_message)
         return (
-            "Selamat datang di Layanan Informasi Kesehatan Denkes.\n"
-            "Bot ini adalah layanan resmi untuk membantu Bapak/Ibu memantau kondisi kesehatan "
-            "harian siswa asrama serta menjawab pertanyaan seputar dunia kesehatan.\n\n"
-            "Sebelum memulai, mohon sebutkan *nama Bapak/Ibu* terlebih dahulu."
+            f"{greeting}\n\n"
+            "*Selamat datang di Layanan Informasi Kesehatan Denkes.*\n"
+            "Kami adalah layanan resmi yang siap membantu Bapak/Ibu memantau kondisi kesehatan "
+            "harian putra/putri di asrama serta melayani pertanyaan seputar dunia kesehatan.\n\n"
+            "Agar kami dapat melayani dengan lebih nyaman, silakan sebutkan *nama Bapak/Ibu* "
+            "terlebih dahulu ya. 😊"
         )
 
     @staticmethod
     def _menu_message(
         parent_name: str | None = None,
-        linked_student: dict[str, Any] | None = None,
+        salutation: str = "Bapak/Ibu",
     ) -> str:
         lines: list[str] = []
         if parent_name:
-            lines.append(f"Terima kasih, *{parent_name}*.")
-        else:
-            lines.append("Selamat datang di Layanan Informasi Kesehatan Denkes.")
-
-        if linked_student is not None:
+            display_name = _format_parent_display_name(parent_name, salutation)
             lines.append(
-                f"Data putra/putri Bapak/Ibu (*{linked_student['nama']}*, "
-                f"NIM/NIS: {linked_student['nis_nrp']}) sudah terhubung otomatis."
+                f"Terima kasih, *{display_name}*. Senang dapat membantu {salutation} hari ini. 🙏"
             )
+        else:
+            lines.append("*Selamat datang di Layanan Informasi Kesehatan Denkes.* 🙏")
 
         lines.extend(
             [
                 "",
-                "Daftar Menu:",
-                "1. Cek Kondisi Kesehatan Siswa (ketik 1, atau langsung ketik nama siswa / NIS).",
-                "2. Tanya Seputar Dunia Kesehatan (ketik 2, atau langsung ajukan pertanyaan kesehatan).",
-                "3. Akhiri Sesi (ketik 3 atau /keluar).",
+                "📋 Daftar Menu:",
+                "1. Cek Kondisi Kesehatan Siswa — ketik *1*, atau langsung tulis nama siswa / NIS.",
+                "2. Tanya Seputar Dunia Kesehatan — ketik *2*, atau langsung ajukan pertanyaan kesehatan.",
+                "3. Akhiri Sesi — ketik *3* atau */keluar*.",
                 "",
-                "Silakan pilih menu atau sampaikan keperluan Bapak/Ibu.",
+                f"Silakan pilih menu di atas atau langsung sampaikan keperluan {salutation}. 😊",
             ]
         )
         return "\n".join(lines)
@@ -444,32 +866,47 @@ class GeminiChatService:
 
         try:
             client = self._get_client(settings.gemini_api_key)
-            try:
-                response = client.models.generate_content(
-                    model=settings.gemini_model,
-                    contents=contents,
-                    config=types.GenerateContentConfig(**config_kwargs),
-                )
-            except Exception as exc:
-                if "thinking_config" in config_kwargs and (
-                    getattr(exc, "code", None) == 400
-                    or getattr(exc, "status_code", None) == 400
-                    or "INVALID_ARGUMENT" in str(exc)
-                ):
-                    logger.warning(
-                        "Model %s menolak thinking_config; mencoba ulang tanpa thinking_config.",
-                        settings.gemini_model,
-                    )
-                    fallback_kwargs = {
-                        k: v for k, v in config_kwargs.items() if k != "thinking_config"
-                    }
-                    response = client.models.generate_content(
-                        model=settings.gemini_model,
-                        contents=contents,
-                        config=types.GenerateContentConfig(**fallback_kwargs),
-                    )
-                else:
-                    raise
+            with self._gemini_semaphore:
+                for attempt in range(2):
+                    try:
+                        try:
+                            response = client.models.generate_content(
+                                model=settings.gemini_model,
+                                contents=contents,
+                                config=types.GenerateContentConfig(**config_kwargs),
+                            )
+                        except Exception as exc:
+                            if "thinking_config" in config_kwargs and (
+                                getattr(exc, "code", None) == 400
+                                or getattr(exc, "status_code", None) == 400
+                                or "INVALID_ARGUMENT" in str(exc)
+                            ):
+                                logger.warning(
+                                    "Model %s menolak thinking_config; mencoba ulang tanpa thinking_config.",
+                                    settings.gemini_model,
+                                )
+                                fallback_kwargs = {
+                                    k: v
+                                    for k, v in config_kwargs.items()
+                                    if k != "thinking_config"
+                                }
+                                response = client.models.generate_content(
+                                    model=settings.gemini_model,
+                                    contents=contents,
+                                    config=types.GenerateContentConfig(**fallback_kwargs),
+                                )
+                            else:
+                                raise
+                        break
+                    except Exception as exc:
+                        if attempt == 0 and _is_rate_limit_error(exc):
+                            logger.warning(
+                                "Gemini API rate limit (429) untuk %s; mencoba ulang dalam 1.5 detik.",
+                                sender,
+                            )
+                            self._sleep(1.5)
+                            continue
+                        raise
             reply_text = (response.text or "").strip()
             if not reply_text:
                 return None
@@ -500,43 +937,42 @@ class GeminiChatService:
                 sender in self._verified_students or sender in self._greeted_senders
             )
             parent_name = self._parent_names.get(sender)
+            salutation = self._parent_salutations.get(sender, "Bapak/Ibu")
             if is_awaiting_name or is_greeted:
                 self._last_seen[sender] = now
 
         if lowered in {"/reset", "/keluar"} or (is_greeted and lowered == "3"):
             self.reset_history(sender)
             return (
+                "Terima kasih telah menghubungi Layanan Informasi Kesehatan Denkes. 🙏\n"
                 "Sesi telah diakhiri dan riwayat percakapan dihapus. "
-                "Silakan kirim pesan apa saja kapan pun Bapak/Ibu ingin memulai kembali."
+                f"Silakan kirim pesan apa saja kapan pun {salutation} ingin memulai kembali. 😊"
             )
 
         if not is_awaiting_name and not is_greeted:
             with self._lock:
                 self._awaiting_name.add(sender)
                 self._last_seen[sender] = now
-            return self._ask_name_message()
+            return self._ask_name_message(cleaned_message)
 
         if is_awaiting_name:
             extracted_name = _extract_parent_name(cleaned_message)
             if extracted_name is None:
                 return (
-                    "Mohon tuliskan *nama Bapak/Ibu* terlebih dahulu agar kami dapat melayani "
-                    "(contoh: Bapak Hendra atau Ibu Ani)."
+                    "Mohon tuliskan *nama Bapak/Ibu* terlebih dahulu ya agar kami dapat melayani "
+                    "dengan nyaman (contoh: Bapak Hendra atau Ibu Ani). 😊"
                 )
 
-            matched_on_name = self.find_students_by_message(extracted_name)
-            linked_student = matched_on_name[0] if len(matched_on_name) == 1 else None
+            _, detected_salutation = detect_gender_salutation(extracted_name)
             with self._lock:
                 self._awaiting_name.discard(sender)
                 self._greeted_senders.add(sender)
                 self._parent_names[sender] = extracted_name
+                self._parent_salutations[sender] = detected_salutation
                 self._last_seen[sender] = now
-                if linked_student is not None:
-                    self._verified_students[sender] = linked_student["id"]
-                    self._histories.pop(sender, None)
             return self._menu_message(
                 parent_name=extracted_name,
-                linked_student=linked_student,
+                salutation=detected_salutation,
             )
 
         if lowered in {
@@ -553,7 +989,7 @@ class GeminiChatService:
             with self._lock:
                 self._verified_students.pop(sender, None)
                 self._histories.pop(sender, None)
-            return self._menu_message(parent_name=parent_name)
+            return self._menu_message(parent_name=parent_name, salutation=salutation)
 
         if lowered == "1":
             active_student_id = self.get_verified_student_id(sender)
@@ -563,22 +999,22 @@ class GeminiChatService:
                     updates = self._db.get_student_health_history(
                         active_student_id, limit=HEALTH_HISTORY_LIMIT
                     )
-                    return _format_student_summary(student, updates)
+                    return _format_student_summary(student, updates, salutation=salutation)
             return (
-                "Silakan ketik *nama siswa*, *NIS/NIM*, atau *nama orang tua/wali* "
-                "untuk mengecek kondisi kesehatan siswa (ketik *menu* untuk kembali ke menu utama)."
+                f"Baik {salutation}, silakan ketik *nama siswa* atau *NIS/NIM* "
+                "untuk mengecek kondisi kesehatan ananda (ketik *menu* untuk kembali ke menu utama). 😊"
             )
 
         if lowered == "2":
             return (
-                "Silakan sampaikan pertanyaan Bapak/Ibu seputar *dunia kesehatan* "
-                "(ketik *menu* untuk kembali ke menu utama)."
+                f"Baik {salutation}, silakan sampaikan pertanyaan {salutation} seputar *dunia kesehatan*. "
+                "Kami siap membantu (ketik *menu* untuk kembali ke menu utama). 😊"
             )
 
         if lowered.startswith(("1 ", "2 ")):
             cleaned_message = cleaned_message[2:].strip()
             if not cleaned_message:
-                return self._menu_message(parent_name=parent_name)
+                return self._menu_message(parent_name=parent_name, salutation=salutation)
             lowered = cleaned_message.lower()
 
         matched_students = self.find_students_by_message(cleaned_message)
@@ -602,7 +1038,7 @@ class GeminiChatService:
                 student["id"], limit=HEALTH_HISTORY_LIMIT
             )
             if _is_pure_identity_message(cleaned_message, student):
-                return _format_student_summary(student, updates)
+                return _format_student_summary(student, updates, salutation=salutation)
             student_id = student["id"]
         else:
             student_id = self.get_verified_student_id(sender)
@@ -615,15 +1051,43 @@ class GeminiChatService:
                     )
 
                 if lowered in _GREETING_ONLY_MESSAGES:
-                    return self._menu_message(parent_name=parent_name)
+                    return self._menu_message(parent_name=parent_name, salutation=salutation)
 
                 if not settings.has_gemini_config:
-                    return self._menu_message(parent_name=parent_name)
+                    return self._menu_message(parent_name=parent_name, salutation=salutation)
 
-                parent_line = (
-                    f"Nama Orang Tua/Wali yang bertanya: {parent_name}\n"
-                    if parent_name
-                    else ""
+                cache_ttl = settings.health_cache_ttl_seconds
+                with self._lock:
+                    has_prior_history = bool(self._histories.get(sender))
+                can_cache_faq = (
+                    cache_ttl > 0
+                    and len(cleaned_message) <= 160
+                    and not has_prior_history
+                )
+                faq_norm = _normalize_faq_key(cleaned_message) if can_cache_faq else ""
+                cache_key = (salutation, faq_norm) if faq_norm else None
+
+                if cache_key is not None:
+                    with self._lock:
+                        cached = self._health_faq_cache.get(cache_key)
+                        if cached is not None and (now - cached[0]) < cache_ttl:
+                            cached_reply = cached[1]
+                            self._histories[sender] = [
+                                types.Content(
+                                    role="user",
+                                    parts=[types.Part.from_text(text=cleaned_message)],
+                                ),
+                                types.Content(
+                                    role="model",
+                                    parts=[types.Part.from_text(text=cached_reply)],
+                                ),
+                            ][-MAX_HISTORY_MESSAGES:]
+                            return cached_reply
+                        if cached is not None:
+                            self._health_faq_cache.pop(cache_key, None)
+
+                parent_line = _build_parent_instruction_line(
+                    parent_name, salutation, prefix="Nama Orang Tua/Wali yang bertanya"
                 )
                 health_only_instruction = (
                     f"{settings.system_prompt}\n\n"
@@ -642,6 +1106,19 @@ class GeminiChatService:
                     settings=settings,
                 )
                 if reply is not None:
+                    if cache_key is not None:
+                        with self._lock:
+                            if len(self._health_faq_cache) >= HEALTH_FAQ_CACHE_MAX_SIZE:
+                                expired_keys = [
+                                    k
+                                    for k, (ts, _) in self._health_faq_cache.items()
+                                    if (now - ts) >= cache_ttl
+                                ]
+                                for k in expired_keys:
+                                    self._health_faq_cache.pop(k, None)
+                                if len(self._health_faq_cache) >= HEALTH_FAQ_CACHE_MAX_SIZE:
+                                    self._health_faq_cache.clear()
+                            self._health_faq_cache[cache_key] = (now, reply)
                     return reply
                 return (
                     "Maaf, layanan tanya-jawab kesehatan sedang mengalami kendala. "
@@ -660,18 +1137,18 @@ class GeminiChatService:
                 student_id, limit=HEALTH_HISTORY_LIMIT
             )
 
-        fast_reply = _try_fast_path_answer(student, updates, cleaned_message)
+        fast_reply = _try_fast_path_answer(
+            student, updates, cleaned_message, salutation=salutation
+        )
         if fast_reply is not None:
             return fast_reply
 
         if not settings.has_gemini_config:
-            return _format_student_summary(student, updates)
+            return _format_student_summary(student, updates, salutation=salutation)
 
         denkes_context = _build_denkes_context(student, updates)
-        parent_line = (
-            f"Nama Orang Tua/Wali yang sedang bertanya: {parent_name}\n"
-            if parent_name
-            else ""
+        parent_line = _build_parent_instruction_line(
+            parent_name, salutation, prefix="Nama Orang Tua/Wali yang sedang bertanya"
         )
         system_instruction = (
             f"{settings.system_prompt}\n\n"
@@ -690,4 +1167,8 @@ class GeminiChatService:
             system_instruction=system_instruction,
             settings=settings,
         )
-        return reply_text if reply_text is not None else _format_student_summary(student, updates)
+        return (
+            reply_text
+            if reply_text is not None
+            else _format_student_summary(student, updates, salutation=salutation)
+        )

@@ -14,7 +14,9 @@ from database import DenkesDatabase
 from denkes_ui import render_denkes_portal_html
 from whatsapp_service import read_wa_status
 
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(level=logging.WARNING)
+for _noisy in ("httpx", "httpx2", "httpcore"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Chatbot WhatsApp Kesehatan Denkes (Gemini)")
@@ -101,6 +103,16 @@ def create_student(body: CreateStudentRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@app.delete("/api/students/{student_id}")
+def delete_student(student_id: int) -> dict[str, Any]:
+    """Delete a student record and its associated health updates."""
+    try:
+        deleted = db.delete_student(student_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"status": "deleted", "student": deleted}
+
+
 @app.post("/api/health-updates", status_code=201)
 def create_health_update(body: CreateHealthUpdateRequest) -> dict[str, Any]:
     """Record a daily Denkes health update for a student."""
@@ -119,6 +131,16 @@ def create_health_update(body: CreateHealthUpdateRequest) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/health-updates/{update_id}")
+def delete_health_update(update_id: int) -> dict[str, Any]:
+    """Delete a single Denkes daily health update record."""
+    try:
+        deleted = db.delete_health_update(update_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"status": "deleted", "update": deleted}
 
 
 @app.get("/api/health-updates")

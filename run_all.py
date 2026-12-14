@@ -23,4 +23,4 @@ if __name__ == "__main__":
     start_portal_server(settings.port)
     print(f"\n[Portal Denkes] Buka di browser: http://localhost:{settings.port}/denkes")
     print(f"[Swagger API]   Buka di browser: http://localhost:{settings.port}/docs")
-    run_whatsapp_bot()
+    run_whatsapp_bot(db=main.db, ai_service=main.ai_service)

@@ -97,6 +97,13 @@ def render_denkes_portal_html() -> str:
       background: #e2e8f0;
       color: var(--text);
     }
+    button.btn-danger {
+      background: #dc2626;
+      color: #ffffff;
+      padding: 6px 10px;
+      font-size: 0.82rem;
+    }
+    button.btn-danger:hover { background: #b91c1c; }
     .msg {
       margin-top: 10px;
       font-size: 0.88rem;
@@ -322,6 +329,7 @@ def render_denkes_portal_html() -> str:
               <th>Update Terakhir</th>
               <th>Status</th>
               <th>Detail Denkes</th>
+              <th>Aksi</th>
             </tr>
           </thead>
           <tbody id="studentsTableBody"></tbody>
@@ -359,6 +367,7 @@ def render_denkes_portal_html() -> str:
               <th>Keluhan</th>
               <th>Tindakan & Catatan Denkes</th>
               <th>Petugas</th>
+              <th>Aksi</th>
             </tr>
           </thead>
           <tbody id="exportUpdatesBody"></tbody>
@@ -372,10 +381,11 @@ def render_denkes_portal_html() -> str:
         Coba cek siswa (<strong>Kondisi Ahmad Fauzan gimana?</strong>, <strong>Suhu Budi berapa?</strong>, <strong>2026001</strong>) atau tanya kesehatan umum (<strong>Cara meredakan demam ringan?</strong>). Bot menolak topik di luar kesehatan. Ketik <strong>/status</strong> atau <strong>/keluar</strong>.
       </div>
       <div id="chatBox" class="chat-box">
-        <div class="bubble bot">Selamat datang di Layanan Informasi Kesehatan Denkes.
-Bot ini adalah layanan resmi untuk membantu Bapak/Ibu memantau kondisi kesehatan harian siswa asrama serta menjawab pertanyaan seputar dunia kesehatan.
+        <div class="bubble bot">Halo, selamat datang di Layanan Informasi Kesehatan Denkes. 🙏
 
-Sebelum memulai, mohon sebutkan nama Bapak/Ibu terlebih dahulu.</div>
+Kami adalah layanan resmi yang siap membantu Bapak/Ibu memantau kondisi kesehatan harian putra/putri di asrama serta melayani pertanyaan seputar dunia kesehatan.
+
+Agar kami dapat melayani dengan lebih nyaman, silakan sebutkan nama Bapak/Ibu terlebih dahulu ya. 😊</div>
       </div>
       <form id="chatForm" class="chat-controls">
         <input type="text" id="chatInput" placeholder="Ketik pesan sebagai orang tua..." required />
@@ -446,6 +456,7 @@ Sebelum memulai, mohon sebutkan nama Bapak/Ibu terlebih dahulu.</div>
           <td>${escapeHtml(dateText)}</td>
           <td><span class="badge ${badgeClass}">${escapeHtml(statusText)}</span></td>
           <td>${escapeHtml(detailText)}</td>
+          <td><button type="button" class="btn-danger" data-delete-student-id="${s.id}" data-delete-student-name="${escapeHtml(s.nama)}">Hapus</button></td>
         `;
         studentsTableBody.appendChild(tr);
       });
@@ -629,7 +640,7 @@ Sebelum memulai, mohon sebutkan nama Bapak/Ibu terlebih dahulu.</div>
       exportInfo.textContent = `Ditemukan ${updates.length} catatan pemeriksaan pada rentang tanggal terpilih.`;
       if (updates.length === 0) {
         exportUpdatesBody.innerHTML =
-          '<tr><td colspan="8" style="color:#5a6b7a;">Tidak ada data pemeriksaan pada tanggal ini.</td></tr>';
+          '<tr><td colspan="9" style="color:#5a6b7a;">Tidak ada data pemeriksaan pada tanggal ini.</td></tr>';
         return;
       }
 
@@ -645,10 +656,53 @@ Sebelum memulai, mohon sebutkan nama Bapak/Ibu terlebih dahulu.</div>
           <td>${escapeHtml(u.keluhan || "-")}</td>
           <td>${escapeHtml(noteText)}</td>
           <td>${escapeHtml(u.petugas || "-")}</td>
+          <td><button type="button" class="btn-danger" data-delete-update-id="${u.id}" data-delete-update-label="${escapeHtml(u.nama)} (${escapeHtml(u.tanggal)})">Hapus</button></td>
         `;
         exportUpdatesBody.appendChild(tr);
       });
     }
+
+    async function deleteRecord(url, confirmMessage, btn) {
+      if (!confirm(confirmMessage)) return;
+      btn.disabled = true;
+      try {
+        const resp = await fetch(url, { method: "DELETE" });
+        const result = await resp.json();
+        if (!resp.ok) {
+          alert(result.detail || "Gagal menghapus data.");
+          return;
+        }
+        await Promise.all([loadStudents(), loadFilteredUpdates()]);
+      } catch (err) {
+        alert("Terjadi kesalahan jaringan saat menghapus data.");
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    studentsTableBody.addEventListener("click", async (e) => {
+      const btn = e.target.closest("button[data-delete-student-id]");
+      if (!btn) return;
+      const studentId = btn.getAttribute("data-delete-student-id");
+      const studentName = btn.getAttribute("data-delete-student-name") || "siswa ini";
+      await deleteRecord(
+        `/api/students/${studentId}`,
+        `Hapus data siswa "${studentName}" beserta seluruh riwayat kesehatannya secara permanen?`,
+        btn
+      );
+    });
+
+    exportUpdatesBody.addEventListener("click", async (e) => {
+      const btn = e.target.closest("button[data-delete-update-id]");
+      if (!btn) return;
+      const updateId = btn.getAttribute("data-delete-update-id");
+      const label = btn.getAttribute("data-delete-update-label") || "catatan ini";
+      await deleteRecord(
+        `/api/health-updates/${updateId}`,
+        `Hapus catatan pemeriksaan "${label}" secara permanen?`,
+        btn
+      );
+    });
 
     document.getElementById("filterUpdatesBtn").addEventListener("click", loadFilteredUpdates);
     document.getElementById("exportCsvBtn").addEventListener("click", () => {
